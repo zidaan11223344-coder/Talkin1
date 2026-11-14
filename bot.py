@@ -1431,6 +1431,15 @@ def _ws_payload_limit():
     return max(1, min(1008, configured))
 
 
+def _ws_inbound_payload_limit():
+    """Allow complete room rosters while keeping the outbound frame limit."""
+    try:
+        configured = int(os.getenv("WS_MAX_INBOUND_MESSAGE_BYTES", "262144"))
+    except (TypeError, ValueError):
+        configured = 262144
+    return max(1008, min(4 * 1024 * 1024, configured))
+
+
 def _is_normal_ws_close_reason(reason):
     """Return True for ordinary peer/TCP closes that should reconnect quietly."""
     value = str(reason or "").casefold()
@@ -1927,7 +1936,7 @@ class RawWebSocket:
         # Consume the complete frame to keep the stream synchronized, then
         # drop it locally. Never send a close frame or tear down the socket for
         # an oversized inbound packet.
-        max_bytes = _ws_payload_limit()
+        max_bytes = _ws_inbound_payload_limit()
         if opcode in (0x1, 0x2, 0x0) and len(data) > max_bytes:
             return ("oversize", {"size": len(data), "limit": max_bytes})
         if opcode == 0x8:
@@ -3339,9 +3348,9 @@ def _looks_like_bot_command(text):
         "sa@", "sav@", "bom@", "aax2@", "ax2@", "ax1@", "aax@", "ax@", "صمم صورتي", "انشر صورتي", "انشر اسمي", "اسم ", "work", "salary", "عمل", "راتبي", ".sa ", ".aa", "vi@", "vip@", "unvip@", "uns@", "ازالة توثيق@", "إزالة توثيق@", "سحب التوثيق@", "إضافة ماستر@", "اضافة ماستر@", "سحب ماستر@", "إزالة ماستر@",
         ".u", "b@", "bl@", "k@", "u@", "ub@", "m@", "member ", "a@", "o@", "ban ", "kick ", "unban ", "admin ", "owner ", "ادمن", "طرد", "حظر", "اونر", "أونر", "عضو", "ماستر", "ماستر توثيق",
         "mas@", "umas@", "vipmas@", "unvipmas@", "-vipmas@", "l@vipmas", "ربح@", "سحب ربح@", "-ربح@", "umas@", "mvip@", "umvip@", "l@mvip", "l@mas", "l@vipmas", "vipmas@", "unvipmas@", "-vipmas@", "ربح@", "سحب ربح@", "-ربح@", "sb@", "ts@", "i@", "inv", "دعوات", "دعوه ", "دعوة ", "invite", "رساله ", "mvip@", "umvip@", "l@mvip", "l@mas", "خروج",
-        "say ", "قل ", "دخول@", "join@", "play ", "music ", "song ", "post@", "publish@", "protection", "enable protection", "disable protection", "رساله ", "تحويل للكل@", "خاص@", "رسالة@", "رساله خاص@", "broadcast@", "رسالهغرف@", "رسالةغرف@", "رساله غرفه@", "رسالة غرفه@", "مشاركه ", "مشاركة ", ".تشغيل ", "بث ", "help", "a1", "a2", "a3", "a4", "a5", "a6", "ns", "التالي", "القائمة التالية", "next", "اوامر", "المسترات", "نقاطي", "نقاط ", "points", "points ", "توب", "توب المراهنين", "توب رهان", "كمين", "الكمين", "top", "ملياري", "مليارات", "مليوني", "ملايين", "هدايا", "gifts", "gv", "sher@", "فتح المليون", "غلق المليون", "فتح مليار", "غلق مليار", "فتح المليار", "غلق المليار", "فحص صورة المليار", "فحص صوره المليار", "فحص_صورة_المليار",
+        "say ", "قل ", "دخول@", "join@", "play ", "music ", "song ", "post@", "publish@", "protection", "enable protection", "disable protection", "رساله ", "تحويل للكل@", "خاص@", "رسالة@", "رساله خاص@", "broadcast@", "رسالهغرف@", "رسالةغرف@", "رساله غرفه@", "رسالة غرفه@", "مشاركه ", "مشاركة ", ".تشغيل ", "بث ", "help", "a1", "a2", "a3", "a4", "a5", "a6", "ns", "التالي", "القائمة التالية", "next", "اوامر", "المسترات", "نقاطي", "نقاط ", "points", "points ", "توب", "توب المراهنين", "توب رهان", "كمين", "الكمين", "top", "ملياري", "مليارات", "مليوني", "ملايين", "هدايا", "gifts", "gv", "sher@", "فتح المليون", "غلق المليون", "فتح مليار", "غلق مليار", "فتح المليار", "غلق المليار", "فحص صورة المليار", "فحص صوره المليار", "فحص_صورة_المليار", "فحص سهم", "فحص الماسه",
         "العاب", "ألعاب", "لعب", "تسليه", "تسلية", "زواج", "زوجه", "تحدي", "لغز", "مزاج", "حظ", "حظ يا نصيب", "نرد", "بورصه", "بورصة", "بورصتي", "my stock history", "my stock market", "سلفني", "سدد سلفتي", "سدد سلفه", "سدد@", "نسبة مزاد", "loan", "محفظة", "محفظه", "محفظتي", "wallet", "portfolio", "my wallet", "بنك", "تخمين", "سؤال", "حجر", "ورق", "مقص", "مليار", "بنك مليون", "ثعبان", "snake", "سناكي", "لودو", "ludo", "انضمام", "join", "rool", "roll", "مراهنة@", "مراهنه@", "رهان@", "مضاربة@", "استثمار@", "حظي@", "زرع", "حصانه", "حصانة", "عملة", "عجلة", "صندوق", "كوب", "كأس", "طاولة", "اونو", "وحش", "بركان", "طائر", "نجم", "حصانة", "فيس", "سنارة", "سناره", "برق", "ياقوت", "صدام", "كاشف", "اسرق", "بوست", "انشر", "تشغيل الحماية", "تشغيل الحمايه", "إيقاف الحماية", "ايقاف الحماية", "mr@", "mbp@",
-        "+sr@", "sr@", "swc", "خاص@", "رسالة@", "broadcast@", "mf@", "+mf@", "-mf@", "l@mf", "l@sr", "l@mbp", "l@a", "l@m", "l@o", "l@b", "is@", "mbp@", "clear@mf", "دخول الكل", "دخولكل", "اضف لملف الغرف", "أضف لملف الغرف", "تشغيل الدعوات", "ايقاف الدعوات", "إيقاف الدعوات", "تشغيل الالعاب", "تشغيل الألعاب", "ايقاف الالعاب", "إيقاف الالعاب", "ايقاف الألعاب", "إيقاف الألعاب", "s@", "صورتي", "صورتك", "my picture", "my photo", "picture me", "سهم", "arrow", "الماسه", "diamond", "ماستي", "صيدي", "توب الماسه", "توب شوت", "sell@", ".صوره", ".صوره@", "شبيه@", "شبيه ", "شبيهك@", "شبيهك ",
+        "+sr@", "sr@", "swc", "خاص@", "رسالة@", "broadcast@", "mf@", "+mf@", "-mf@", "l@mf", "l@sr", "l@mbp", "l@a", "l@m", "l@o", "l@b", "is@", "mbp@", "clear@mf", "دخول الكل", "دخولكل", "اضف لملف الغرف", "أضف لملف الغرف", "تشغيل الدعوات", "ايقاف الدعوات", "إيقاف الدعوات", "تشغيل الالعاب", "تشغيل الألعاب", "ايقاف الالعاب", "إيقاف الالعاب", "ايقاف الألعاب", "إيقاف الألعاب", "s@", "صورتي", "صورتك", "my picture", "my photo", "picture me", "سهم", "arrow", "الماسه", "diamond", "ماستي", "صيدي", "توب الماسه", "توب شوت", "بيع@", "بيع ", "sell@", "sell ", ".صوره", ".صوره@", "شبيه@", "شبيه ", "شبيهك@", "شبيهك ",
         ".دخول غرفي", "دخول غرفي", "دخولغرفي", "my rooms", "start verification", "stop verification", "تشغيل التوثيق", "إيقاف التوثيق", "ايقاف التوثيق",
     )
     prefixes = prefixes + (
@@ -5810,7 +5819,7 @@ def _default_help_sections():
             '📋 أوامر الإدارة — 3 | التوثيق وVIP\n━━━━━━━━━━━━\nvi@اسم — توثيق مستخدم\nuns@اسم — سحب التوثيق\nسحب التوثيق@اسم — سحب التوثيق\nإزالة توثيق@اسم — سحب التوثيق\nتوثيق الكل — توثيق كل الأعضاء\nvi — عدد الموثقين\nvip@اسم — منح VIP\nunvip@اسم — سحب VIP\nvip — عدد أعضاء VIP\nmvip@اسم — إضافة ماستر توثيق\numvip@اسم — سحب ماستر توثيق\nl@mvip — عرض ماسترات التوثيق',
             '📋 أوامر الإدارة — 4 | التوثيق والحماية\n━━━━━━━━━━━━\nتشغيل التوثيق — تشغيل نظام التوثيق\nإيقاف التوثيق — إيقاف نظام التوثيق\nحماية@اسم_الغرفة — قائمة الحماية الخاصة بالماستر\nتشغيل/إيقاف الحماية — إعداد عام للغرفة\nحالة الحماية — عرض الحالة\nحمايه البوت — حماية داخلية للبوت\nالمحظورين — المحظورون داخل البوت',
             '📋 أوامر الإدارة — 5 | الفلتر والنشر\n━━━━━━━━━━━━\nmf@on — تشغيل فلتر الكلمات\nmf@off — إيقاف فلتر الكلمات\n+mf@كلمة — إضافة كلمة للفلتر\n-mf@كلمة — حذف كلمة من الفلتر\nl@mf — عرض كلمات الفلتر\nclear@mf — مسح كلمات الفلتر\nl@mfb — عرض المحظورين بسبب الفلتر\nl@mbp — عرض الممنوعين من النشر\nmbp@اسم — فك منع النشر\namf@اسم — استثناء مستخدم من حظر الفلتر',
-            '📋 أوامر الإدارة — 6 | أوامر النظام والتشخيص\n━━━━━━━━━━━━\nحالة البوت — حالة الاتصال\nرام / cpu — الموارد\nمالذي يؤخرك — تشخيص تأخر الرد (لماستر المتغيرات فقط)\nفحص الماس — فحص ألماسة تجريبية داخل الغرفة\nتنظيف — حذف الملفات المؤقتة\nنسخ احتياطي — إنشاء نسخة\nإعادة تشغيل البوت — إعادة تشغيل الخدمة\nتشغيل الماستر / إيقاف الماستر / حالة الماستر\nتشغيل/إيقاف الدعوات\nتشغيل/إيقاف الألعاب\nفحص صورة المليون / فحص صورة المليار — معاينة داخل الغرفة',
+            '📋 أوامر الإدارة — 6 | أوامر النظام والتشخيص\n━━━━━━━━━━━━\nحالة البوت — حالة الاتصال\nرام / cpu — الموارد\nمالذي يؤخرك — تشخيص تأخر الرد (لماستر المتغيرات فقط)\nفحص الماس — فحص ألماسة تجريبية داخل الغرفة\nتنظيف — حذف الملفات المؤقتة\nنسخ احتياطي — إنشاء نسخة\nإعادة تشغيل البوت — إعادة تشغيل الخدمة\nتشغيل الماستر / إيقاف الماستر / حالة الماستر\nتشغيل/إيقاف الدعوات\nتشغيل/إيقاف الألعاب\nفحص صورة المليون / فحص صورة المليار — معاينة داخل الغرفة\nفحص سهم — معاينة بطاقة فوز التنين الملكي باسم وصورة BOT_MASTER\nفحص الماسه — معاينة بطاقة فوز الألماسة الملكية باسم وصورة BOT_MASTER',
             '📋 أوامر الإدارة — 7 | النقاط وسجلاتها\n━━━━━━━━━━━━\nmsb@اسم@عدد — إضافة نقاط من الماستر في الخاص\n-sb@اسم@عدد — خصم نقاط (الماستر الكامل في الخاص)\nربح@اسم — 3 انتصارات ثم خسارة في رهانات المستخدم\n-ربح@اسم — إلغاء التحكم بنتائج رهاناته\nسحب ربح@اسم — إيقاف التحكم بنتائج رهاناته\nts@اسم@عدد — استبدال رصيد المستخدم بدل رصيده القديم\nتحويل للكل@عدد — تحويل جماعي للمستخدمين الموجودين في الغرف\nسجل التحويل — عرض سجل عمليات النقاط\nسدد@اسم — سداد سلفة مستخدم بالكامل من رصيده\nنسبة مزاد 4 — ضبط ربح/خسارة استرداد المزاد إلى 4% (لماستر)\nسجل تحويل@اسم — عرض التحويلات إلى مستخدم\n\nمثال التسوية:\nts@ahmd555@5000',
             '📋 أوامر الإدارة — 8 | الغرف والقوائم\n━━━━━━━━━━━━\nغرفي / myrooms — عرض الغرف المتصلة\nدخول الكل / دخولكل — دخول الغرف المحفوظة\nاضف لملف الغرف — حفظ الغرف الحالية\nجلب غرف السيرفر — طلب قائمة الغرف\ninv / دعوات / invite — جلب أعضاء الغرفة\ns@اسم — البحث عن اسم في الغرف\nis@اسم — عرض وجود المستخدم ورتبته المحلية\nl@a — قائمة الإداريين\nl@m — قائمة الأعضاء\nl@o — قائمة الأونرات\nl@b — قائمة المحظورين\nl@all — عرض قوائم الغرفة بالتتابع',
             '📋 أوامر الإدارة — 9 | إعدادات وقوائم إضافية\n━━━━━━━━━━━━\namf@اسم / -amf@اسم — إضافة/سحب استثناء الفلتر\nl@amf — عرض مستثني الفلتر\nl@mfb — عرض المحظورين بسبب الفلتر\nl@mbp — عرض الممنوعين من النشر\nmr@عدد — ضبط حد تكرار الأوامر\nsf@on / sf@off — إعداد فلتر أمان الغرفة\nl@mas — عرض الماسترات\nl@mvip — عرض ماسترات التوثيق\n📌 تستخدم ns للتنقل حتى آخر قائمة.',
@@ -5824,7 +5833,7 @@ def _default_help_sections():
             '🎮 A3 — الألعاب — 2: الرهان والحظ\n━━━━━━━━━━━━\n14. رهان@مبلغ — bet/wager\n15. مضاربة@مبلغ — duel\n16. حظي@مبلغ — my luck\n17. استثمار@مبلغ — investment\n18. حظ@مبلغ — luck@amount\n44. كمين — تحدي لاعبَين؛ من يتفادى الفخ يفوز بمليار نقطة.\nتوب المراهنين / توب رهان — ترتيب أعلى 10 حسب إجمالي الرهانات المسجلة.\n📌 الحد الأدنى لجميع الرهانات المدفوعة 100k نقطة؛ اكتب 100k أو أكثر. «حظ» بلا مبلغ يبقى مجانيًا.',
             '🎮 A3 — الألعاب — 3: البنك والجوائز\n━━━━━━━━━━━━\n19. بنك مليون — bank million\n20. مليار — billion\n21. زرع@رمز — farm/crop@item\n22. فيس@اسم — face@name\n📌 زرع أو farm يعرض المحاصيل؛ 30 محصولاً كحد أقصى في كل قائمة، ثم ns للتالي. الأسماء العربية والإنجليزية مقبولة.',
             '🎮 A3 — الألعاب — 4: ألعاب الغرف\n━━━━━━━━━━━━\n23. ثعبان — snake/snakes and ladders\n24. لودو — ludo\n25. سنارة — fishing/fishing rod/snare\n26. برق — lightning\n27. ياقوت — ruby\n28. صدام — crash\n29. كاشف — detector/guess who\n\n🔨 المزاد العالمي: الماستر في الخاص يرسل شغل لعبة مزاد / أوقف لعبة مزاد.\nافتح مزاد — يختار البوت سلعة نادرة ويرسل صورتها (≤50 KB).\nمزايده — تسجيل؛ عند 3 مشاركين يبدأه الفاتح، وعند 5 يبدأ تلقائياً.\nبعد البدء: المزايدة بالدور لمدة 60 ثانية، ولكل لاعب 10 ثوانٍ قبل التمرير التلقائي. عند دورك اكتب «زايد <المبلغ>»؛ أول مزايدة لا تقل عن السعر الابتدائي، وكل مزايدة لاحقة أعلى من السعر الحالي بـ10,000,000 نقطة على الأقل، أو اكتب «تمرير». يتجاهل البوت أوامر المزايدة خارج الدور بصمت.\nأثناء الجولة، مزايده تعني أن المزاد شغال؛ انتظر انتهاءه. فاتح الجولة أو الماستر يستطيع إقفاله بأمر «اقفل المزاد». بعد الإغلاق: «زايد/مزايده» يرد بأن المزاد مغلق وانتظر جولة أخرى.\nsv — عرض مقتنيات المزاد؛ red auction <الرمز> — الاسترداد بالحظ بنسبة الربح/الخسارة المضبوطة.',
-            '🎮 A3 — ألعاب إضافية\n━━━━━━━━━━━━\nسدد سلفتي — خصم السلفة كاملة من رصيدك إذا كان كافياً.\n30. زواج / marriage\n31. تحدي / challenge\n32. لغز / riddle\n33. مزاج / mood\n34. حصانه / horse\n35. تسليه / entertainment\n36. بورصة / stock — استثمار تلقائي بالذهب بعد التحذير؛ بورصتي لسجلك\n37. اسرق@اسم / steal\n38. شبيه@اسم / lookalike\n39. Shot / شوت — صيد عادي؛ التنين بعد الإعلان\n40. صيد مزه / صيد مز — اختيار عضو عشوائي وصورة عامة\n41. طليقي — اختيار طليق عشوائي\n42. خلع — حكم مزاح ورد النفقات\n43. طلاق — حكم مزاح بالثلاث\n📌 ns للقائمة التالية.',
+            '🎮 A3 — ألعاب إضافية\n━━━━━━━━━━━━\nسدد سلفتي — خصم السلفة كاملة من رصيدك إذا كان كافياً.\n30. زواج / marriage\n31. تحدي / challenge\n32. لغز / riddle\n33. مزاج / mood\n34. حصانه / horse\n35. تسليه / entertainment\n36. بورصة / stock — استثمار تلقائي بالذهب بعد التحذير؛ بورصتي لسجلك\n37. اسرق@اسم / steal\n38. شبيه@اسم / lookalike\n39. Shot / شوت — صيد عادي؛ التنين بعد الإعلان\nبيع@الماس الملكي@العدد — بيع الألماسات الملكية\nبيع@التنين الملكي@العدد — بيع التنانين الملكية\n40. صيد مزه / صيد مز — اختيار عضو عشوائي وصورة عامة\n41. طليقي — اختيار طليق عشوائي\n42. خلع — حكم مزاح ورد النفقات\n43. طلاق — حكم مزاح بالثلاث\n📌 ns للقائمة التالية.',
             '🏏 A3 — الألعاب — 6: الكركيت\n━━━━━━━━━━━━\nللماستر في الخاص: تشغيل لعبة الكركيت / start cricket game لتفعيل الملفات؛ الإيقاف .cr 0 / stop cricket game.\nللموثقين داخل الغرفة: أرسل .cr 1 لفتح الإعداد، ثم أرسل رقمًا من 1 إلى 4 (مثل .cr 4) وبعدها يرسل كل لاعب Join. عند بدء المباراة يعلن البوت أسماء الفريقين والغرفتين في جميع غرفه، ثم تنضم الغرفة الثانية بـ Join.\nبعد اكتمال الفريقين: 1 هجوم أو 2 دفاع. كل لاعب 6 كرات؛ أرسل 0–6. bot أو cricket 1..4 مباراة فردية. الجائزة 200,000 نقطة، مع صور الكرات والبطّة والهتريك.',
         ],
         4: [
@@ -6058,8 +6067,14 @@ _NAME_BIDI_CONTROLS = frozenset(
 )
 
 def _clean_name_for_image(text):
-    """Remove a mention prefix and invisible bidi overrides from image text."""
-    raw = str(text or "").lstrip("@")
+    """Normalize styled Unicode letters for fonts, then strip invisible bidi controls.
+
+    Mathematical bold/italic alphabets (𝐀𝐁𝐂), full-width letters and similar
+    compatibility glyphs often have no glyph in the installed Arabic fonts and
+    appear as square boxes. NFKC converts their readable letters to the normal
+    alphabet while keeping visible symbols such as ☀ and emoji intact.
+    """
+    raw = unicodedata.normalize("NFKC", str(text or "").lstrip("@"))
     return "".join(ch for ch in raw if ch not in _NAME_BIDI_CONTROLS)
 
 def _strip_hidden_image_decorations(text):
@@ -12829,6 +12844,51 @@ class TalkinBot:
         worker.start()
         return True
 
+    def _send_game_open_announcement(self, room, text):
+        """Send one opening notice per room and suppress back-to-back notices.
+
+        Royal arrow/diamond and ordinary-shot schedulers can wake at nearly
+        the same time, or be started twice during reconnect recovery. Keep a
+        short per-room gate so users never receive duplicate opening notices
+        one after another. The event itself remains valid; only the repeated
+        notification is suppressed.
+        """
+        room = str(room or "").strip()
+        if not room:
+            return False
+        try:
+            gap = max(0.0, float(os.getenv("GAME_OPEN_ANNOUNCEMENT_GAP_SECONDS", "8") or 8))
+        except (TypeError, ValueError):
+            gap = 8.0
+        lock = getattr(self, "_game_open_announcement_lock", None)
+        if lock is None:
+            self._game_open_announcement_lock = lock = threading.RLock()
+        now = time.monotonic()
+        key = _norm_room(room)
+        with lock:
+            recent = getattr(self, "_game_open_announcement_recent", None)
+            if not isinstance(recent, dict):
+                recent = self._game_open_announcement_recent = {}
+            previous = recent.get(key)
+            if isinstance(previous, dict) and now - float(previous.get("at", 0) or 0) < gap:
+                self.log("[GAME-ANNOUNCE] suppressed back-to-back opening notice:", room)
+                return False
+            recent[key] = {"at": now, "text": str(text or "")[:240]}
+            if len(recent) > 512:
+                cutoff = now - max(60.0, gap * 10.0)
+                self._game_open_announcement_recent = {
+                    saved_key: saved for saved_key, saved in recent.items()
+                    if isinstance(saved, dict) and float(saved.get("at", 0) or 0) >= cutoff
+                }
+        try:
+            return self.send_room_text(room, text) is not False
+        except Exception:
+            with lock:
+                current = getattr(self, "_game_open_announcement_recent", {}).get(key)
+                if isinstance(current, dict) and current.get("at") == now:
+                    getattr(self, "_game_open_announcement_recent", {}).pop(key, None)
+            raise
+
     def _localize_room_text(self, room, text):
         """Localize common bot notices for rooms selected as English."""
         if self._effective_room_language(room) != "en":
@@ -16823,14 +16883,28 @@ class TalkinBot:
                 profile_user.setdefault("photo", profile_user.get("avatar_url") or profile_user.get("photo_url") or profile_user.get("profile_photo_url") or profile_user.get("image_url") or profile_user.get("url") or profile_user.get("media"))
                 profile_user.setdefault("user_id", profile_user.get("id") or profile_user.get("uid") or profile_user.get("user_id"))
                 # Some Talkin gateways return only {photo/url} for get_profile.
-                # If exactly one lookup is pending, bind that response to its
-                # requested account instead of losing the animated avatar.
-                if not profile_user.get("username"):
-                    pending = getattr(self, "_profile_lookup_pending", {})
-                    live_pending = [item for item in (pending.values() if isinstance(pending, dict) else [])
-                                    if isinstance(item, dict) and float(item.get("expires", 0) or 0) >= time.monotonic()]
-                    if len(live_pending) == 1:
-                        profile_user["username"] = live_pending[0].get("username", "")
+                # First match ResultMessage.uid to Query.id_; only use a single
+                # outstanding request as a compatibility fallback when uid is absent.
+                matched_request = None
+                pending = getattr(self, "_profile_lookup_pending", {})
+                if not isinstance(pending, dict):
+                    pending = {}
+                now_mono = time.monotonic()
+                live_pending = []
+                for request_id, item in list(pending.items()):
+                    if (not isinstance(item, dict)
+                            or float(item.get("expires", 0) or 0) < now_mono):
+                        pending.pop(request_id, None)
+                    else:
+                        live_pending.append((str(request_id), item))
+                response_uid = str(result.get("uid") or "").strip()
+                if response_uid:
+                    matched_request = pending.pop(response_uid, None)
+                if matched_request is None and not profile_user.get("username") and len(live_pending) == 1:
+                    request_id, matched_request = live_pending[0]
+                    pending.pop(request_id, None)
+                if not profile_user.get("username") and isinstance(matched_request, dict):
+                    profile_user["username"] = matched_request.get("username", "")
                 if profile_user.get("username"):
                     users.append(profile_user)
             # Do not associate a bare URL from a generic ResultMessage with
@@ -16865,6 +16939,18 @@ class TalkinBot:
                         and photo.startswith(("http://", "https://"))):
                     self.user_photos[username.casefold()] = photo
                     self.user_photos[_norm_user(username)] = photo
+                    if user_id:
+                        self.user_photos["id:" + user_id] = photo
+                    # Explicitly named profile responses complete any outstanding
+                    # request for this same user, so stale records cannot block
+                    # photo association for a later room.
+                    pending = getattr(self, "_profile_lookup_pending", {})
+                    if isinstance(pending, dict):
+                        wanted = _norm_user(username)
+                        for request_id, pending_item in list(pending.items()):
+                            if (isinstance(pending_item, dict)
+                                    and _norm_user(pending_item.get("username", "")) == wanted):
+                                pending.pop(request_id, None)
             photo_count = sum(
                 1 for user in users
                 if str(user.get("photo") or "").startswith(("http://", "https://"))
@@ -17189,24 +17275,44 @@ class TalkinBot:
         try:
             action = "get_profile" if alternate else PROFILE_LOOKUP_ACTION
             type_name = "profile" if alternate else PROFILE_LOOKUP_TYPE
+
+            # Talkin ResultMessage.uid echoes Query.id_. Give every profile
+            # lookup its own correlation token. The old username-keyed pending
+            # map retained old requests for 20 seconds; simultaneous responses
+            # without an embedded username then could not be attributed safely.
+            request_id = secrets.token_urlsafe(15)[:20]
             pending = getattr(self, "_profile_lookup_pending", None)
             if not isinstance(pending, dict):
                 pending = self._profile_lookup_pending = {}
-            pending[key] = {"username": username, "expires": now + 20.0}
+            for old_id, old_item in list(pending.items()):
+                if (not isinstance(old_item, dict)
+                        or float(old_item.get("expires", 0) or 0) < now):
+                    pending.pop(old_id, None)
+            pending[request_id] = {
+                "username": username,
+                "username_key": key,
+                "request_id": request_id,
+                "expires": now + 20.0,
+                "created": now,
+            }
             sent = self.send_query(encode_query(
                 action,
                 type_=type_name,
                 to=username,
                 value="none",
+                id_=request_id,
             ))
-            self.log("[PROFILE-PHOTO] direct get_profile request sent:", key, "alternate=" + str(bool(alternate)))
+            if sent is False:
+                pending.pop(request_id, None)
+            self.log("[PROFILE-PHOTO] direct get_profile request sent:",
+                     key, "alternate=" + str(bool(alternate)), "request_id=" + request_id)
             return sent is not False
         except Exception as exc:
             self.log("[PROFILE-PHOTO] direct get_profile request failed:", type(exc).__name__)
             return False
 
-    def _lookup_profile_photo(self, username):
-        """Resolve a photo by cached Talkin user id first, then by username."""
+    def _lookup_profile_photo(self, username, preferred_room=""):
+        """Resolve a profile photo from cache, any stored room ID, then username."""
         raw_username = str(username or "").strip().lstrip("@")
         normalized = raw_username.casefold()
         if not normalized or normalized in {
@@ -17220,12 +17326,29 @@ class TalkinBot:
             if photo.startswith(("http://", "https://", "//")):
                 return "https:" + photo if photo.startswith("//") else photo
         client = getattr(getattr(self, "db", None), "client", None)
-        if not client:
-            return ""
         profile_ids = getattr(self, "user_profile_ids", {})
         user_id = ""
         if isinstance(profile_ids, dict):
             user_id = str(profile_ids.get(normalized) or profile_ids.get(_norm_user(raw_username)) or "").strip()
+        if not user_id:
+            try:
+                # The profile may have been learned in a different room. Use
+                # the persistent roster index so the lookup works from every
+                # room, not just the room whose occupants were loaded first.
+                user_id = str(_stored_user_id(raw_username, preferred_room=preferred_room) or "").strip()
+                if user_id:
+                    if not isinstance(getattr(self, "user_profile_ids", None), dict):
+                        self.user_profile_ids = {}
+                    self.user_profile_ids[normalized] = user_id
+                    self.user_profile_ids[_norm_user(raw_username)] = user_id
+            except Exception as exc:
+                self.log("[PROFILE-PHOTO] stored roster ID lookup failed:", type(exc).__name__)
+        if user_id:
+            cached_by_id = str(photos.get("id:" + user_id, "") or "").strip() if isinstance(photos, dict) else ""
+            if cached_by_id.startswith(("http://", "https://", "//")):
+                return "https:" + cached_by_id if cached_by_id.startswith("//") else cached_by_id
+        if not client:
+            return ""
         photo_fields = (
             "photo_url", "photo", "avatar_url", "avatar", "image_url", "picture",
             "profile_photo", "profile_photo_url", "profile_picture_url",
@@ -20899,9 +21022,10 @@ class TalkinBot:
             return True
 
     def _render_royal_winner_card(self, item, username, avatar_url=""):
-        """Place the real winner name and avatar inside the generated winner panel."""
+        """Render winner identity into the artwork's gold frame (never a red overlay)."""
         if not PIL_AVAILABLE:
             return None
+        item = "royal_dragon" if item == "royal_dragon" else "royal_diamond"
         asset = "royal_dragon_winner_3d.jpg" if item == "royal_dragon" else "royal_diamond_winner_3d.jpg"
         source = ASSETS_DIR / "treasures" / asset
         if not source.is_file():
@@ -20910,42 +21034,87 @@ class TalkinBot:
             with Image.open(source) as raw:
                 card = raw.convert("RGBA")
             card.thumbnail((960, 640), Image.Resampling.LANCZOS)
-            panel = Image.new("RGBA", card.size, (0, 0, 0, 0))
-            draw = ImageDraw.Draw(panel)
             width, height = card.size
-            left, top, right, bottom = 42, max(0, height - 142), width - 42, height - 24
-            draw.rounded_rectangle((left, top, right, bottom), radius=28, fill=(145, 8, 18, 230), outline=(255, 92, 92, 245), width=3)
+
             avatar = None
             if avatar_url:
                 try:
-                    response = requests.get(str(avatar_url), timeout=(3, 8), headers={"User-Agent": "Talkin1Bot/1.0"})
+                    response = requests.get(str(avatar_url), timeout=(3, 8),
+                                            headers={"User-Agent": "Talkin1Bot/1.0"})
                     response.raise_for_status()
                     with Image.open(io.BytesIO(response.content)) as raw_avatar:
                         avatar = raw_avatar.convert("RGBA")
-                    avatar.thumbnail((86, 86), Image.Resampling.LANCZOS)
+                    avatar.thumbnail((88, 88), Image.Resampling.LANCZOS)
                 except Exception as exc:
                     self.log("[ROYAL-HUNT] winner avatar download failed:", repr(exc))
-            if avatar is not None:
-                size = 86
-                avatar = avatar.resize((size, size), Image.Resampling.LANCZOS)
-                mask = Image.new("L", (size, size), 0)
-                ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
-                card.paste(avatar, (left + 22, top + 26), mask)
-                draw = ImageDraw.Draw(panel)
-                draw.ellipse((left + 22, top + 26, left + 22 + size, top + 26 + size), outline=(255, 220, 220, 255), width=3)
-                text_x = left + 132
-            else:
-                text_x = left + 28
-            font_candidates = [ASSETS_DIR / "NotoSansArabic-SemiBold.ttf", ASSETS_DIR / "DejaVuSans-Bold.ttf", Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")]
+
+            font_candidates = [
+                ASSETS_DIR / "NotoSansArabic-SemiBold.ttf",
+                ASSETS_DIR / "DejaVuSans-Bold.ttf",
+                Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            ]
             font_path = next((fp for fp in font_candidates if fp.is_file()), None)
-            font = ImageFont.truetype(str(font_path), 34) if font_path else ImageFont.load_default()
+            font_size = max(18, int(width * 0.052))
+            font = ImageFont.truetype(str(font_path), font_size) if font_path else ImageFont.load_default()
             name = str(username or "").strip().lstrip("@")[:32]
             label = f"الفائز: @{name}"
-            draw.text((text_x, top + 46), label, fill=(255, 255, 255, 255), font=font, stroke_width=1, stroke_fill=(0, 0, 0, 180))
-            card.alpha_composite(panel)
+
+            if item == "royal_dragon":
+                # The dragon artwork already contains a gold nameplate near its bottom.
+                # Fit the avatar and winner name inside that existing plate.
+                x1, y1, x2, y2 = (int(width * .245), int(height * .755),
+                                  int(width * .755), int(height * .895))
+                avatar_size = max(38, int((y2 - y1) * .78))
+                avatar_x = x1 + int((x2 - x1) * .07)
+                avatar_y = y1 + (y2 - y1 - avatar_size) // 2
+                text_left = avatar_x + avatar_size + int(width * .025)
+                text_right = x2 - int(width * .025)
+            else:
+                # The diamond artwork has no built-in nameplate: extend the canvas
+                # below the artwork and create a matching navy-and-gold footer there.
+                footer_h = max(112, int(height * .22))
+                expanded = Image.new("RGBA", (width, height + footer_h), (8, 13, 35, 255))
+                expanded.alpha_composite(card, (0, 0))
+                card = expanded
+                draw_bg = ImageDraw.Draw(card)
+                margin = int(width * .055)
+                draw_bg.rounded_rectangle(
+                    (margin, height + 12, width - margin, height + footer_h - 12),
+                    radius=max(16, int(width * .025)),
+                    fill=(12, 19, 48, 245),
+                    outline=(218, 174, 75, 255),
+                    width=max(3, int(width * .006)),
+                )
+                x1, y1, x2, y2 = margin, height + 12, width - margin, height + footer_h - 12
+                avatar_size = min(88, int(footer_h * .66))
+                avatar_x = x1 + int(width * .045)
+                avatar_y = y1 + (y2 - y1 - avatar_size) // 2
+                text_left = avatar_x + avatar_size + int(width * .035)
+                text_right = x2 - int(width * .04)
+
+            if avatar is not None:
+                avatar = avatar.resize((avatar_size, avatar_size), Image.Resampling.LANCZOS)
+                mask = Image.new("L", (avatar_size, avatar_size), 0)
+                ImageDraw.Draw(mask).ellipse((0, 0, avatar_size - 1, avatar_size - 1), fill=255)
+                card.paste(avatar, (avatar_x, avatar_y), mask)
+                ImageDraw.Draw(card).ellipse(
+                    (avatar_x, avatar_y, avatar_x + avatar_size, avatar_y + avatar_size),
+                    outline=(255, 220, 130, 255), width=max(2, int(width * .004))
+                )
+
+            draw = ImageDraw.Draw(card)
+            available = max(80, text_right - text_left)
+            # Reduce font size when the master username is long.
+            while font_size > 14 and draw.textbbox((0, 0), label, font=font)[2] > available:
+                font_size -= 2
+                font = ImageFont.truetype(str(font_path), font_size) if font_path else ImageFont.load_default()
+            text_y = y1 + ((y2 - y1) - font_size) // 2
+            draw.text((text_left, text_y), label, fill=(255, 239, 190, 255),
+                      font=font, stroke_width=1, stroke_fill=(30, 20, 5, 220))
+
             out = BASE_DIR / "generated_publish" / f"royal_winner_{item}_{uuid.uuid4().hex}.jpg"
             out.parent.mkdir(parents=True, exist_ok=True)
-            card.convert("RGB").save(out, "JPEG", quality=88, optimize=True, progressive=True)
+            card.convert("RGB").save(out, "JPEG", quality=90, optimize=True, progressive=True)
             return out
         except Exception as exc:
             self.log("[ROYAL-HUNT] winner card failed:", repr(exc))
@@ -20967,22 +21136,44 @@ class TalkinBot:
             self._royal_hunt_round_seq += 1
             self._royal_hunt_event = {
                 "id": self._royal_hunt_round_seq, "kind": item,
-                "ends_at": now + 180.0, "winner": "",
+                "ends_at": now + 180.0, "winner": "", "announced": False,
             }
             event = dict(self._royal_hunt_event)
         if not announce:
             return event
         rooms = sorted({str(r).strip() for r in (self._active_rooms() or []) if str(r).strip()}, key=str.casefold)
+        opening_barrier = threading.Barrier(len(rooms)) if rooms else None
         def announce_room(target):
             if item == "royal_dragon":
-                text = "👑🐉 ظهر التنين الملكي! الجولة مفتوحة 3 دقائق — اكتب «سهم» أو «arrow» للفوز بـ 2 مليار."
+                text = "🏹 الجولة الملكية: سهم التنين 🐉\nظهر التنين الملكي! الجولة مفتوحة 3 دقائق.\nأرسل «سهم» فقط للمشاركة والفوز بـ 2 مليار نقطة."
             else:
-                text = "👑💎 ظهرت الألماسة الملكية! الجولة مفتوحة 3 دقائق — اكتب «الماسه» أو «diamond» للفوز بـ 4 مليارات."
-            try: self.send_room_text(target, text)
+                text = "💎 الجولة الملكية: صيد الألماسة\nظهرت الألماسة الملكية! الجولة مفتوحة 3 دقائق.\nأرسل «الماسه» فقط للمشاركة والفوز بـ 4 مليارات نقطة."
+            # Text-only round announcement; winner cards are sent only after a win.
+            try:
+                if opening_barrier is not None:
+                    opening_barrier.wait(timeout=10.0)
+                with self._royal_hunt_lock:
+                    current = getattr(self, "_royal_hunt_event", None)
+                    if (
+                        not isinstance(current, dict)
+                        or current.get("id") != event.get("id")
+                        or current.get("winner")
+                        or current.get("opening_cancelled")
+                    ):
+                        return
+                self._send_game_open_announcement(target, text)
             except Exception as exc: self.log("[ROYAL-HUNT] announce failed:", target, repr(exc))
         if rooms:
-            with ThreadPoolExecutor(max_workers=min(16, len(rooms)), thread_name_prefix="royal-open") as pool:
+            # Launch one send per room concurrently. This minimizes room-to-room
+            # skew and keeps every room's opening notice ahead of any winner result.
+            with ThreadPoolExecutor(max_workers=max(1, len(rooms)), thread_name_prefix="royal-open") as pool:
                 list(pool.map(announce_room, rooms))
+        with self._royal_hunt_lock:
+            current = self._royal_hunt_event
+            if isinstance(current, dict) and current.get("id") == event.get("id"):
+                current["announced"] = True
+                current["opening_complete_at"] = time.monotonic()
+        self.log("[ROYAL-HUNT] round announcement barrier released", event.get("id"), "rooms=", len(rooms))
         return event
     def _royal_hunt_command(self, room, sender, raw):
         text = " ".join(str(raw or "").strip().casefold().replace("أ", "ا").replace("إ", "ا").split()).replace("ة", "ه")
@@ -21011,16 +21202,41 @@ class TalkinBot:
             lines = [f"{i}. @{name} — 💎 {diamond} | 🐉 {dragon}" for i,(diamond,dragon,name) in enumerate(rows, 1)]
             self.send_room_text(room, "🏆 توب الألماسة والتنين الملكي\n" + ("\n".join(lines) if lines else "لا توجد نتائج بعد."))
             return True
-        sell = re.fullmatch(r"(?:بيع|sell)@(ملكي|ملكيه|الملكيه|الملكي|تنين ملكي|الماسه|royal|dragon|diamond)@([0-9]+)", text)
+        # Royal inventory sales accept Arabic/English aliases and both
+        # بيع@الماس الملكي@2 and بيع الماس الملكي 2 forms.
+        sell = re.fullmatch(
+            r"(?:بيع|sell)\s*@?\s*(.+?)\s*(?:@|×|x|\s)\s*([0-9٠-٩۰-۹]+)",
+            text,
+            re.I,
+        )
         if sell:
-            label, amount = sell.group(1), int(sell.group(2)); is_diamond = ("ماس" in label or label in {"ملكيه", "الملكيه", "diamond"})
-            result = self._royal_hunt.sell(sender, sender, "royal_diamond" if is_diamond else "royal_dragon", amount)
+            label = " ".join(sell.group(1).strip().split())
+            amount_text = sell.group(2).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789"))
+            amount = int(amount_text)
+            diamond_aliases = {
+                "ماس", "الماس", "الماسه", "الماس الملكي", "الماس الملكيه",
+                "الماسه الملكيه", "الالماس الملكي", "الالماسه الملكيه",
+                "الماسه الملكي", "diamond", "royal diamond", "ملكيه", "الملكيه",
+            }
+            dragon_aliases = {
+                "تنين", "التنين", "تنين ملكي", "التنين الملكي", "تنين الملكي",
+                "dragon", "royal", "royal dragon", "الملكي",
+            }
+            if label not in diamond_aliases and label not in dragon_aliases:
+                self.send_room_text(room, "❌ نوع غير معروف. استخدم: بيع@الماس الملكي@العدد أو بيع@التنين الملكي@العدد.")
+                return True
+            is_diamond = label in diamond_aliases
+            if amount < 1:
+                self.send_room_text(room, "❌ أدخل كمية صحيحة أكبر من صفر.")
+                return True
+            item_key = "royal_diamond" if is_diamond else "royal_dragon"
+            result = self._royal_hunt.sell(sender, sender, item_key, amount)
             if not result.get("ok"):
-                self.send_room_text(room, "❌ لا تملك الكمية المطلوبة للبيع.")
+                self.send_room_text(room, "❌ لا تملك الكمية المطلوبة للبيع. اكتب «صيدي» لمعرفة مخزونك.")
             else:
                 _add_points(sender, result["value"], repay_loan=True)
-                item = "الألماسة الملكية" if is_diamond else "التنين الملكي"
-                self.send_room_text(room, f"✅ تم بيع {result['sold']} من {item} مقابل +{_fmt_points(result['value'])} نقطة.")
+                item_name = "الألماسة الملكية" if is_diamond else "التنين الملكي"
+                self.send_room_text(room, f"✅ تم بيع {result['sold']} من {item_name} مقابل +{_fmt_points(result['value'])} نقطة.")
             return True
         if text in {"سهم", "arrow", "صيد التنين الملكي", "صيد تنين ملكي", "سهم ملكي", "سهم التنين الملكي", "royal dragon hunt", "hunt royal dragon"}:
             # Arrow is reserved for the royal dragon; Shot remains the ordinary hunt.
@@ -21037,6 +21253,9 @@ class TalkinBot:
                 target = "التنين الملكي" if item == "royal_dragon" else "الألماسة الملكية"
                 self.send_room_text(room, f"❌ لم تعثر على {target}؛ لا توجد جولة معلنة الآن.")
                 return True
+            if not event.get("announced", True):
+                self.send_room_text(room, "⏳ يجري نشر إعلان الجولة في جميع الغرف؛ أعد المحاولة بعد لحظة.")
+                return True
             field = "dragon" if item == "royal_dragon" else "diamond"
             if event.get("kind") != item:
                 current = "التنين الملكي" if event.get("kind") == "royal_dragon" else "الألماسة الملكية"
@@ -21047,28 +21266,64 @@ class TalkinBot:
                 target = "التنين الملكي" if item == "royal_dragon" else "الألماسة الملكية"
                 self.send_room_text(room, f"🏹 رميت {'سهمًا' if item == 'royal_dragon' else 'الماسة'} ولم تعثر على {target}." )
                 return True
+            event_id = event.get("id")
             event["winner"] = str(sender)
-        self._royal_hunt.add(sender, sender, item, room)
-        value = ROYAL_DRAGON_VALUE if item == "royal_dragon" else ROYAL_DIAMOND_VALUE
-        _add_points(sender, value, repay_loan=True)
-        base = _public_base_url()
-        label = "التنين الملكي 🐉" if item == "royal_dragon" else "الألماسة الملكية 💎"
-        avatar_url = getattr(self, "user_photos", {}).get(_norm_user(sender), "") or self._lookup_profile_photo(sender)
-        winner_card = self._render_royal_winner_card(item, sender, avatar_url)
-        optimized = _optimize_social_media_asset(winner_card) if winner_card else None
-        media = f"{base}/publish/{quote(Path(optimized).name)}" if base and optimized else ""
-        verb = "اصطاد" if item == "royal_dragon" else "اصطاد"
-        message = f"🏆 @{str(sender).lstrip('@')} {verb} {label}!\n💰 الجائزة: +{_fmt_points(value)} نقطة\n📷 اسم الفائز وصورته داخل بطاقة الفوز."
-        rooms = sorted({str(r).strip() for r in (self._active_rooms() or []) if str(r).strip()} | {str(room).strip()})
-        def deliver(target):
-            try:
-                self.send_room_text(target, message)
-                if media: self.send_room_media(target, media, "image")
-            except Exception as exc: self.log("[ROYAL-HUNT] result failed:", target, repr(exc))
-        if rooms:
-            with ThreadPoolExecutor(max_workers=min(16, len(rooms)), thread_name_prefix="royal-result") as pool:
-                list(pool.map(deliver, rooms))
+        try:
+            threading.Thread(
+                target=self._royal_hunt_winner_worker,
+                args=(room, sender, item, event_id),
+                name="royal-hunt-winner",
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            self.log("[ROYAL-HUNT] winner worker start failed:", repr(exc))
+            self.send_room_text(room, "⚠️ تم تسجيل الفوز، لكن تعذر بدء تجهيز بطاقة الفوز. أبلغ الماستر.")
         return True
+
+    def _royal_hunt_winner_worker(self, room, sender, item, event_id=None):
+        """Award the winner and fan out the winner card away from the receive loop."""
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with self._royal_hunt_lock:
+                current = getattr(self, "_royal_hunt_event", None)
+                if not event_id or not isinstance(current, dict) or current.get("id") != event_id:
+                    break
+                completed_at = float(current.get("opening_complete_at", 0) or 0)
+                if completed_at:
+                    remaining = 0.35 - (time.monotonic() - completed_at)
+                    if remaining > 0:
+                        time.sleep(min(remaining, 0.05))
+                        continue
+                    break
+            time.sleep(0.02)
+        try:
+            self._royal_hunt.add(sender, sender, item, room)
+            value = ROYAL_DRAGON_VALUE if item == "royal_dragon" else ROYAL_DIAMOND_VALUE
+            _add_points(sender, value, repay_loan=True)
+            base = _public_base_url()
+            label = "التنين الملكي 🐉" if item == "royal_dragon" else "الألماسة الملكية 💎"
+            avatar_url = getattr(self, "user_photos", {}).get(_norm_user(sender), "") or self._lookup_profile_photo(sender)
+            winner_card = self._render_royal_winner_card(item, sender, avatar_url)
+            optimized = _optimize_social_media_asset(winner_card) if winner_card else None
+            media = f"{base}/publish/{quote(Path(optimized).name)}" if base and optimized else ""
+            message = f"🏆 @{str(sender).lstrip('@')} اصطاد {label}!\n💰 الجائزة: +{_fmt_points(value)} نقطة\n📷 اسم الفائز وصورته داخل بطاقة الفوز."
+            rooms = sorted({str(r).strip() for r in (self._active_rooms() or []) if str(r).strip()} | {str(room).strip()})
+            def deliver(target):
+                try:
+                    self.send_room_text(target, message)
+                    if media:
+                        self.send_room_media(target, media, "image")
+                except Exception as exc:
+                    self.log("[ROYAL-HUNT] result failed:", target, repr(exc))
+            if rooms:
+                with ThreadPoolExecutor(max_workers=max(1, len(rooms)), thread_name_prefix="royal-result") as pool:
+                    list(pool.map(deliver, rooms))
+        except Exception as exc:
+            self.log("[ROYAL-HUNT] winner processing failed:", repr(exc))
+            try:
+                self.send_room_text(room, "❌ تعذر إكمال احتساب أو إعلان الفوز؛ راجع سجل البوت.")
+            except Exception:
+                pass
 
     def _fishing_event_worker(self):
         interval = 600.0
@@ -21118,7 +21373,26 @@ class TalkinBot:
                 return False
         return True
 
-    def _broadcast_dragon_hunter_result(self, username, room, reward):
+    def _broadcast_dragon_hunter_result(self, username, room, reward, event_id=None):
+        # Do not let a fast winner overtake a slow room's opening notice.
+        # _start_fishing_event records this only after every opening send has
+        # returned from the socket.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            with getattr(self, "_fishing_lock", threading.RLock()):
+                current = getattr(self, "_fishing_event", None)
+                if not event_id or not isinstance(current, dict) or current.get("id") != event_id:
+                    break
+                completed_at = float(current.get("opening_complete_at", 0) or 0)
+                if completed_at:
+                    # Small network/socket settling gap prevents a winner
+                    # frame from being queued beside the final opening frame.
+                    remaining = 0.35 - (time.monotonic() - completed_at)
+                    if remaining > 0:
+                        time.sleep(min(remaining, 0.05))
+                        continue
+                    break
+            time.sleep(0.02)
         try:
             rooms = set(self._active_rooms())
         except Exception:
@@ -21153,10 +21427,10 @@ class TalkinBot:
             with ThreadPoolExecutor(max_workers=min(8, len(target_rooms)), thread_name_prefix="dragon-result") as pool:
                 list(pool.map(announce, target_rooms))
 
-    def _queue_dragon_hunter_broadcast(self, username, room, reward):
+    def _queue_dragon_hunter_broadcast(self, username, room, reward, event_id=None):
         worker = threading.Thread(
             target=self._broadcast_dragon_hunter_result,
-            args=(username, room, reward),
+            args=(username, room, reward, event_id),
             daemon=True,
             name="dragon-hunter-announcement",
         )
@@ -21169,7 +21443,7 @@ class TalkinBot:
             self._fishing_lock = lock = threading.RLock()
         with lock:
             self._fishing_event_seq = int(getattr(self, "_fishing_event_seq", 0)) + 1
-            event = {"id": self._fishing_event_seq, "started_at": now, "ends_at": now + 600.0}
+            event = {"id": self._fishing_event_seq, "started_at": now, "ends_at": now + 600.0, "announced": False}
             self._fishing_event = event
             self._fishing_shots = set()
             self._fishing_pending_shots = set()
@@ -21180,25 +21454,43 @@ class TalkinBot:
         except Exception:
             rooms = sorted({str(room).strip() for room in getattr(self, "connected_rooms", set()) if str(room).strip()}, key=str.casefold)
         rooms = [target_room for target_room in rooms if not _game_results_disabled_for_room(target_room)]
+        opening_barrier = threading.Barrier(len(rooms)) if rooms else None
         def announce_open(target_room):
             if self._configured_room_language(target_room) == "en":
                 announcement = (
-                    "🏹 Hunting trip open! Every 10 minutes.\n"
-                    "🐉 Dragon spotted — first Shot catches it for 1,000,000 points."
+                    "🎯 Ordinary Shot round is open!\n"
+                    "🐉 Dragon spotted — send Shot to catch it for 1,000,000 points."
                 )
             else:
                 announcement = (
-                    "🏹 بدأت رحلة الصيد! كل 10 دقائق.\n"
-                    "🐉 التنين موجود — أول من يرسل شوت أو Shot يصيده ويحصل على مليون نقطة."
+                    "🎯 جولة الشوت العادي بدأت!\n"
+                    "🐉 ظهر التنين — أرسل «شوت» فقط لصيده والفوز بمليون نقطة."
                 )
             try:
-                self.send_room_text(target_room, announcement)
+                if opening_barrier is not None:
+                    opening_barrier.wait(timeout=10.0)
+                with lock:
+                    current = getattr(self, "_fishing_event", None)
+                    if (
+                        not isinstance(current, dict)
+                        or current.get("id") != event.get("id")
+                        or current.get("winner")
+                        or current.get("opening_cancelled")
+                    ):
+                        return
+                self._send_game_open_announcement(target_room, announcement)
             except Exception as exc:
                 self.log("[FISHING] dragon event announcement failed:", target_room, repr(exc))
 
         if rooms:
-            with ThreadPoolExecutor(max_workers=min(8, len(rooms)), thread_name_prefix="dragon-open") as pool:
+            with ThreadPoolExecutor(max_workers=max(1, len(rooms)), thread_name_prefix="dragon-open") as pool:
                 list(pool.map(announce_open, rooms))
+        with lock:
+            current = getattr(self, "_fishing_event", None)
+            if isinstance(current, dict) and current.get("id") == event.get("id"):
+                current["announced"] = True
+                current["opening_complete_at"] = time.monotonic()
+        self.log("[FISHING] round announcement barrier released", event.get("id"), "rooms=", len(rooms))
         self.log("[FISHING] event opened", self._fishing_event_seq, "rooms=", len(rooms))
         return event
 
@@ -21214,6 +21506,9 @@ class TalkinBot:
         cooldown_remaining = 0.0
         with lock:
             event = getattr(self, "_fishing_event", None)
+            if isinstance(event, dict) and not event.get("announced", True) and now < float(event.get("ends_at", 0)):
+                self.send_room_text(room, "⏳ يجري نشر إعلان جولة الشوت في جميع الغرف؛ أعد المحاولة بعد لحظة.")
+                return True
             if not isinstance(event, dict) or now < float(event.get("started_at", 0)) or now >= float(event.get("ends_at", 0)):
                 event_id = None
             else:
@@ -21312,8 +21607,14 @@ class TalkinBot:
                 self._record_dragon_hunter(username, room)
             except Exception as exc:
                 self.log("[FISHING] dragon hunter badge registration failed:", repr(exc))
-            self._queue_dragon_hunter_broadcast(username, room, reward)
-            self._send_game_winner_card("hunt_dragon", username, [room], respect_room_filter=False)
+            self._queue_dragon_hunter_broadcast(username, room, reward, event_id)
+            threading.Thread(
+                target=self._send_game_winner_card,
+                args=("hunt_dragon", username, [room]),
+                kwargs={"respect_room_filter": False},
+                daemon=True,
+                name="shot-winner-card",
+            ).start()
             return True
 
         if language == "en":
@@ -22355,7 +22656,7 @@ class TalkinBot:
                 history.append(image_url)
                 recent[query_key] = history[-8:]
                 self._internet_picture_recent = recent
-                self.send_room_text(room, "صورتك هي الصورة")
+                self.send_room_text(room, f"📸 صورتك هي: {label}")
             except Exception as exc:
                 self.log("[RANDOM-PICTURE] search failed:", type(exc).__name__, str(exc)[:200])
                 try:
@@ -22423,7 +22724,19 @@ class TalkinBot:
             photos = getattr(self, "user_photos", {})
             if not isinstance(photos, dict):
                 return ""
-            for cache_key in (str(candidate).casefold(), _norm_user(candidate)):
+            raw_candidate = str(candidate or "").strip().lstrip("@")
+            keys = [raw_candidate.casefold(), _norm_user(raw_candidate)]
+            # Depending on the room gateway, RoomEvent.from can be the numeric
+            # Talkin account ID instead of the visible username.
+            if raw_candidate.isdigit():
+                keys.insert(0, "id:" + raw_candidate)
+            profile_ids = getattr(self, "user_profile_ids", {})
+            if isinstance(profile_ids, dict):
+                uid = str(profile_ids.get(_norm_user(raw_candidate)) or
+                          profile_ids.get(raw_candidate.casefold()) or "").strip()
+                if uid.isdigit():
+                    keys.insert(0, "id:" + uid)
+            for cache_key in dict.fromkeys(keys):
                 value = str(photos.get(cache_key) or "").strip()
                 if value.startswith(("http://", "https://", "//")):
                     return "https:" + value if value.startswith("//") else value
@@ -22449,33 +22762,49 @@ class TalkinBot:
             return find_cached()
 
         def profile_photo_worker():
+            lookup_lock = getattr(self, "_profile_picture_lookup_lock", None)
+            if lookup_lock is None:
+                lookup_lock = self._profile_picture_lookup_lock = threading.Lock()
             try:
-                # Talkin room events can expose a display name in one field
-                # and the canonical account name in another. Ask get_profile
-                # for every candidate, then accept only a photo keyed to one
-                # of those candidates.
-                for candidate in candidates:
-                    self._queue_profile_roster_refresh(room, candidate)
-                found_name, photo_url = wait_for_photo(2.5)
-                if not photo_url:
-                    for candidate in candidates:
-                        self._request_native_profile_lookup(candidate, alternate=True)
-                    found_name, photo_url = wait_for_photo(2.5)
-                if not photo_url:
-                    self._request_native_profile_roster(room, legacy=True)
-                    found_name, photo_url = wait_for_photo(4.0)
+                # Do not fire multiple get_profile requests at once: some Talkin
+                # gateways return a profile photo without its username. A single
+                # in-flight lookup lets the response be safely tied to the right
+                # account. This lock is in a worker, never in the room event loop.
+                with lookup_lock:
+                    found_name, photo_url = find_cached()
 
-                # Try all possible username fields from RoomEvent; server builds
-                # differ on whether the canonical account is in field 2/17/22.
-                if not photo_url:
-                    for candidate in candidates:
-                        try:
-                            photo_url = self._lookup_profile_photo(candidate)
-                        except Exception as lookup_exc:
-                            self.log("[PROFILE-PICTURE] DB lookup failed:", _norm_user(candidate), type(lookup_exc).__name__)
-                        if photo_url:
-                            found_name = candidate
-                            break
+                    # First use the profile table / any persisted room roster ID.
+                    if not photo_url:
+                        for candidate in candidates:
+                            try:
+                                photo_url = self._lookup_profile_photo(candidate, preferred_room=room)
+                            except Exception as lookup_exc:
+                                self.log("[PROFILE-PICTURE] DB lookup failed:", _norm_user(candidate), type(lookup_exc).__name__)
+                            if photo_url:
+                                found_name = candidate
+                                break
+
+                    # Query Talkin directly, one canonical candidate at a time.
+                    # This works even when the account is not in the primary room.
+                    if not photo_url:
+                        for candidate in candidates:
+                            self._request_native_profile_lookup(candidate)
+                            found_name, photo_url = wait_for_photo(2.0)
+                            if photo_url:
+                                break
+                            self._request_native_profile_lookup(candidate, alternate=True)
+                            found_name, photo_url = wait_for_photo(2.0)
+                            if photo_url:
+                                break
+
+                    # Only as a final fallback, refresh the roster for the exact
+                    # room where the user typed «صورتي» (never broadcast elsewhere).
+                    if not photo_url:
+                        self._request_native_profile_roster(room, legacy=False)
+                        found_name, photo_url = wait_for_photo(3.0)
+                    if not photo_url:
+                        self._request_native_profile_roster(room, legacy=True)
+                        found_name, photo_url = wait_for_photo(2.0)
 
                 if not photo_url:
                     # A few room gateways do not return UserItems for a
@@ -25229,7 +25558,8 @@ class TalkinBot:
             "فحص_صورة_المليون": "million",
             "فحص صورة المليار": "billion", "فحص صوره المليار": "billion",
             "فحص_صورة_المليار": "billion",
-        }.get(low)
+            "فحص سهم": "royal_dragon", "فحص الماسه": "royal_diamond",
+        }.get(game_low)
         if image_check:
             if not _is_primary_master(sender_name):
                 self.send_room_text(room, "🔒 فحص صور الجوائز مخصص للماستر الموجود في متغير BOT_MASTER.")
@@ -25245,14 +25575,26 @@ class TalkinBot:
                 if not PIL_AVAILABLE:
                     raise RuntimeError("Pillow غير مثبت")
                 winner_name = str(BOT_MASTER or sender_name).strip().lstrip("@")
-                card = render_money_game_winner_card(image_check, winner_name)
-                url = f"{base}/games/{card.name}"
+                if image_check in {"royal_dragon", "royal_diamond"}:
+                    avatar_url = (getattr(self, "user_photos", {}).get(_norm_user(winner_name), "")
+                                  or self._lookup_profile_photo(winner_name))
+                    card = self._render_royal_winner_card(image_check, winner_name, avatar_url)
+                    if not card:
+                        raise RuntimeError("تعذر إنشاء بطاقة الفوز الملكية")
+                    optimized = _optimize_social_media_asset(card)
+                    if not optimized:
+                        raise RuntimeError("تعذر تجهيز صورة البطاقة للإرسال")
+                    url = f"{base}/publish/{quote(Path(optimized).name)}"
+                    label = "السهم / التنين الملكي 🐉" if image_check == "royal_dragon" else "الماسة الملكية 💎"
+                else:
+                    card = render_money_game_winner_card(image_check, winner_name)
+                    url = f"{base}/games/{card.name}"
+                    label = "المليون" if image_check == "million" else "المليار"
                 self._verify_public_media_url(url, "image")
-                label = "المليون" if image_check == "million" else "المليار"
-                self.send_room_text(room, f"🧪 اختبار صورة {label} — اسم الماستر: @{winner_name}")
+                self.send_room_text(room, f"🧪 اختبار بطاقة الفوز: {label} — @{winner_name}")
                 if self.send_room_media(room, url, "image") is False:
                     raise RuntimeError("تعذر إرسال الصورة إلى الغرفة")
-                self.send_private_text(sender_name, f"✅ أُرسلت صورة فحص {label} إلى الغرفة {room} باسم @{winner_name}.")
+                self.send_private_text(sender_name, f"✅ أُرسلت بطاقة فحص {label} إلى الغرفة {room} باسم @{winner_name}.")
             except Exception as exc:
                 self.send_private_text(sender_name, f"❌ تعذر إنشاء/إرسال صورة الفحص: {exc}")
             return True
@@ -26576,22 +26918,25 @@ class TalkinBot:
             "members_list", "admins_list", "owners_list", "banned_list"
         }
         if pending.get("user_room_rank_check"):
-            room_key = _norm_room(source_room)
+            room_key = _norm_room(room)
             state = getattr(self, "_pending_user_room_rank_checks", {}).get(room_key)
             if not isinstance(state, dict) or state.get("request_id") != pending.get("request_id"):
                 return False
-            users = self._extract_room_list_users(result)
             requester_key = _norm_user(state.get("requester", ""))
-            found = next(
-                (u for u in users if _norm_user(u.get("username")) == requester_key),
-                None,
-            )
-            if found:
-                reported_role = str(found.get("role") or "member").casefold().strip().replace(" ", "_")
-                return self._finish_user_room_rank_check(room_key, reported_role)
-            if pending.get("request_mode") == "app":
-                return self._fallback_user_room_rank(room_key, pending.get("request_id"))
-            return self._finish_user_room_rank_check(room_key, missing=True)
+            # The text response is only a preview. Use it when the requested
+            # account is explicitly listed, otherwise keep waiting for the
+            # complete binary roster instead of reporting a false miss.
+            for line in body.splitlines():
+                match = re.match(r"^\s*\d+\.\s+(.+?)\s*$", line)
+                if not match:
+                    continue
+                name = match.group(1).strip().lstrip("@").strip()
+                if _norm_user(name) == requester_key:
+                    return self._finish_user_room_rank_check(
+                        room_key,
+                        {"o": "owner", "a": "admin", "m": "member", "b": "outcast"}.get(label, "member"),
+                    )
+            return False
 
         if pending.get("bot_role_check"):
             self.log("[ROOM-ROLE] ignored text preview; waiting for complete server list")
@@ -30611,6 +30956,43 @@ class TalkinBot:
         threading.Thread(target=worker, name="message-translation", daemon=True).start()
 
     def _publish_personal_design(self, room, sender, design_kind, is_private=False):
+        """Queue personal-design publication and immediately release the room event loop."""
+        sender = str(sender or "").strip().lstrip("@")
+        key = (_norm_user(sender), str(design_kind or "portrait"))
+        lock = getattr(self, "_personal_design_publish_lock", None)
+        if lock is None:
+            lock = self._personal_design_publish_lock = threading.RLock()
+        pending = getattr(self, "_personal_design_publish_pending", None)
+        if not isinstance(pending, set):
+            pending = self._personal_design_publish_pending = set()
+        with lock:
+            if key in pending:
+                self.send_private_text(sender, "⏳ نشر تصميمك جارٍ بالفعل؛ يمكنك متابعة استخدام بقية الأوامر.")
+                return True
+            pending.add(key)
+        def worker():
+            try:
+                self._publish_personal_design_worker(room, sender, design_kind, is_private=is_private)
+            except Exception as exc:
+                self.log("[PERSONAL-DESIGN] background publish failed:", repr(exc))
+                try:
+                    self.send_private_text(sender, "❌ تعذر إكمال نشر التصميم؛ راجع سجل البوت.")
+                except Exception:
+                    pass
+            finally:
+                with lock:
+                    pending.discard(key)
+        try:
+            threading.Thread(target=worker, name="personal-design-publish", daemon=True).start()
+            self.send_private_text(sender, "⏳ بدأ نشر تصميمك في الخلفية؛ يمكنك إرسال أوامر أخرى الآن.")
+        except Exception as exc:
+            with lock:
+                pending.discard(key)
+            self.log("[PERSONAL-DESIGN] worker start failed:", repr(exc))
+            self.send_private_text(sender, "❌ تعذر بدء نشر التصميم؛ حاول مرة أخرى.")
+        return True
+
+    def _publish_personal_design_worker(self, room, sender, design_kind, is_private=False):
         """Broadcast the user's last generated portrait/name card with standard publish reactions."""
         sender = str(sender or "").strip().lstrip("@")
         key = _norm_user(sender)
@@ -30878,37 +31260,63 @@ class TalkinBot:
                 notice = "🚫 لا يمكن تصميم اسم يحتوي على لفظ محظور."
                 self.send_private_text(sender, notice) if is_private else self.send_room_text(room, notice)
                 return True
+            busy_lock = getattr(self, "_personal_name_card_lock", None)
+            if busy_lock is None:
+                busy_lock = self._personal_name_card_lock = threading.Lock()
+            busy = getattr(self, "_personal_name_card_busy", set())
+            key = _norm_user(sender)
+            with busy_lock:
+                if key in busy:
+                    notice = "⏳ بطاقة اسمك قيد التجهيز بالفعل؛ انتظر ظهورها ثم أرسل اسماً جديداً."
+                    self.send_private_text(sender, notice) if is_private else self.send_room_text(room, notice)
+                    return True
+                busy.add(key)
+                self._personal_name_card_busy = busy
+
+            def name_card_worker():
+                try:
+                    image_path = render_3d_name_card(name)
+                    base = _public_base_url()
+                    if not base:
+                        raise RuntimeError("PUBLIC_BASE_URL غير مضبوط")
+                    media_url = f"{base}/publish/{quote(image_path.name)}"
+                    self._verify_public_media_url(media_url, "image")
+                    with getattr(self, "_personal_design_lock", threading.RLock()):
+                        designs = getattr(self, "personal_designs", None)
+                        if not isinstance(designs, dict):
+                            designs = self.personal_designs = {}
+                        user_designs = designs.get(key)
+                        if not isinstance(user_designs, dict):
+                            user_designs = {}
+                        user_designs["name"] = {
+                            "kind": "name", "filename": image_path.name,
+                            "media_type": "image", "name": name,
+                            "created_at": time.time(), "username": str(sender),
+                        }
+                        designs[key] = user_designs
+                        _save_local_json(DATA_DIR / "personal_designs.json", designs)
+                    sent = (self.send_private_media(sender, media_url, "image", filename=image_path.name)
+                            if is_private else self.send_room_media(room, media_url, "image"))
+                    if sent is False:
+                        raise RuntimeError("رفض الاتصال إرسال الصورة")
+                    notice = f"✨ تم تصميم بطاقة الاسم «{name}» وحفظها. لنشرها في كل الغرف أرسل: انشر اسمي"
+                    self.send_private_text(sender, notice) if is_private else self.send_room_text(room, notice)
+                except Exception as exc:
+                    self.log("[DESIGN] name card failed:", repr(exc))
+                    notice = "❌ تعذر إنشاء صورة الاسم. تحقق من Pillow ورابط الوسائط العام."
+                    self.send_private_text(sender, notice) if is_private else self.send_room_text(room, notice)
+                finally:
+                    with busy_lock:
+                        busy.discard(key)
+
+            self.send_private_text(sender, "⏳ جاري تجهيز بطاقة الاسم في الخلفية؛ يمكنك إرسال أوامر أخرى الآن.") if is_private else self.send_room_text(room, "⏳ جاري تجهيز بطاقة الاسم في الخلفية؛ يمكنك إرسال أوامر أخرى الآن.")
             try:
-                image_path = render_3d_name_card(name)
-                base = _public_base_url()
-                if not base:
-                    raise RuntimeError("PUBLIC_BASE_URL غير مضبوط")
-                media_url = f"{base}/publish/{quote(image_path.name)}"
-                self._verify_public_media_url(media_url, "image")
-                key = _norm_user(sender)
-                with getattr(self, "_personal_design_lock", threading.RLock()):
-                    designs = getattr(self, "personal_designs", None)
-                    if not isinstance(designs, dict):
-                        designs = self.personal_designs = {}
-                    user_designs = designs.get(key)
-                    if not isinstance(user_designs, dict):
-                        user_designs = {}
-                    user_designs["name"] = {
-                        "kind": "name", "filename": image_path.name,
-                        "media_type": "image", "name": name,
-                        "created_at": time.time(), "username": str(sender),
-                    }
-                    designs[key] = user_designs
-                    _save_local_json(DATA_DIR / "personal_designs.json", designs)
-                sent = (self.send_private_media(sender, media_url, "image", filename=image_path.name)
-                        if is_private else self.send_room_media(room, media_url, "image"))
-                if sent is False:
-                    raise RuntimeError("رفض الاتصال إرسال الصورة")
-                notice = f"✨ تم تصميم بطاقة الاسم «{name}» وحفظها. لنشرها في كل الغرف أرسل: انشر اسمي"
-                self.send_private_text(sender, notice) if is_private else self.send_room_text(room, notice)
+                threading.Thread(target=name_card_worker, name="personal-name-card", daemon=True).start()
             except Exception as exc:
-                self.log("[DESIGN] name card failed:", repr(exc))
-                notice = "❌ تعذر إنشاء صورة الاسم. تحقق من Pillow ورابط الوسائط العام."
+                with busy_lock:
+                    busy.discard(key)
+                self.log("[DESIGN] name card worker start failed:", type(exc).__name__)
+                notice = "❌ تعذر بدء تجهيز بطاقة الاسم. أعد المحاولة."
                 self.send_private_text(sender, notice) if is_private else self.send_room_text(room, notice)
             return True
 
@@ -31922,9 +32330,13 @@ class TalkinBot:
             return
         if self._handle_top_wagerers(room, body):
             return
-        profile_sender = frm or username or str(event.get(17, "") or "").strip()
+        # In some rooms field 2 is a display label or numeric sender ID while
+        # field 22 is the canonical Talkin username. Prefer the canonical field
+        # so «صورتي» can resolve a member who has not appeared in the primary
+        # room's roster cache.
+        profile_sender = username or event_user_22 or event_user_17 or frm
         profile_sender_candidates = [
-            frm, event_user_22, event_user_17, username,
+            username, event_user_22, event_user_17, frm,
             str(event.get("username", "") or ""),
         ]
         if self._handle_personal_design_command(room, body, profile_sender):
@@ -32476,12 +32888,26 @@ class TalkinBot:
                 self._process_room_list(result.get("rooms"))
             if result.get("users") or result.get("room_admin"):
                 # Occupants responses do not always echo the room name. When a
-                # single native list request is pending, bind either users or
-                # RoomAdmin responses to that requested room.
+                # native list request is pending, bind either users or
+                # RoomAdmin responses to that requested room. If multiple
+                # room-less responses are pending, correlate FIFO by request
+                # time instead of dropping every response until timeout.
                 if not result.get("_occupants_room"):
-                    pending_rooms = list(getattr(self, "_pending_room_lists", {}).keys())
-                    if len(pending_rooms) == 1:
+                    pending_map = getattr(self, "_pending_room_lists", {})
+                    pending_rooms = list(pending_map.keys())
+                    if pending_rooms:
+                        pending_rooms.sort(
+                            key=lambda key: float(
+                                (pending_map.get(key) or {}).get("requested_at", 0) or 0
+                            )
+                        )
                         result["_occupants_room"] = pending_rooms[0]
+                        if len(pending_rooms) > 1:
+                            self.log(
+                                "[ROOM-LIST] response omitted room; FIFO-correlated",
+                                "room=", pending_rooms[0],
+                                "pending=", len(pending_rooms),
+                            )
                 _inv_collecting = bool(
                     getattr(self, "_inv_roster_pending", None)
                     and isinstance(getattr(self, "_inv_roster_pending", None), dict)
