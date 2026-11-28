@@ -29,6 +29,7 @@ import io
 import sys
 import inspect
 import gc
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlparse, unquote, urlencode, quote
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
@@ -37,6 +38,22 @@ from pathlib import Path
 from decimal import Decimal, InvalidOperation
 
 import requests
+from requests.adapters import HTTPAdapter
+
+_HTTP_SESSION_LOCAL = threading.local()
+
+def _http_session():
+    """Return a thread-local Requests session with reusable pooled connections."""
+    session = getattr(_HTTP_SESSION_LOCAL, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=24, pool_maxsize=24, max_retries=0, pool_block=False)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        session.headers.update({"Connection": "keep-alive"})
+        _HTTP_SESSION_LOCAL.session = session
+    return session
+
 try:
     from supabase import create_client
 except Exception:
@@ -55,6 +72,13 @@ from cricket_integration import CricketIntegration
 import shop as member_shop
 from treasure_mining import DIAMOND_KEYS, ITEMS as MINING_ITEMS, MiningStore, format_cooldown, resolve_item_keys
 from royal_hunt import RoyalHuntStore, ROYAL_DRAGON_VALUE, ROYAL_DIAMOND_VALUE
+try:
+    from talkin_xmpp_invites import send_room_membership_invites
+except Exception as _xmpp_invite_import_error:
+    # The room-command invitation path does not need XMPP. Keep the bot
+    # importable when the optional legacy XMPP helper is not deployed.
+    def send_room_membership_invites(*args, _error=str(_xmpp_invite_import_error), **kwargs):
+        raise RuntimeError(f"Optional XMPP invitation helper unavailable: {_error}")
 # Environment priority: platform variables, then the project's .env, then
 # non-empty defaults from .env.example. This lets deployment-specific paths win.
 _ENV_BASE_DIR = Path(__file__).resolve().parent
@@ -113,7 +137,7 @@ MUSIC_CONCURRENT_FRAGMENTS = int(os.getenv("MUSIC_CONCURRENT_FRAGMENTS", "16"))
 MUSIC_BUFFER_SIZE = int(os.getenv("MUSIC_BUFFER_SIZE", str(4 * 1024 * 1024)))
 MUSIC_THROTTLED_RATE = int(os.getenv("MUSIC_THROTTLED_RATE", str(128 * 1024)))
 MUSIC_COOLDOWN = float(os.getenv("MUSIC_COOLDOWN", "15"))
-MUSIC_DIRECT_CACHE_TTL = float(os.getenv("MUSIC_DIRECT_CACHE_TTL", "300"))
+MUSIC_DIRECT_CACHE_TTL = float(os.getenv("MUSIC_DIRECT_CACHE_TTL", "45"))
 # Reuse successfully prepared MP3 files for repeated requests. The cache is
 # disposable and bounded; each request still receives its own public media file.
 MUSIC_FILE_CACHE_TTL = max(60.0, float(os.getenv("MUSIC_FILE_CACHE_TTL", "1800")))
@@ -197,6 +221,46 @@ def _music_candidate_score(query, title, uploader=""):
 
 
 MUSIC_FAST_LOOKUP_TIMEOUT = 6.0
+_MUSIC_JS_RUNTIME_LOCK = threading.Lock()
+_MUSIC_JS_RUNTIME_VALUE = None
+_MUSIC_JS_RUNTIME_CHECKED = False
+
+def _music_js_runtime():
+    """Detect a supported yt-dlp JavaScript runtime once per process."""
+    global _MUSIC_JS_RUNTIME_VALUE, _MUSIC_JS_RUNTIME_CHECKED
+    if _MUSIC_JS_RUNTIME_CHECKED:
+        return _MUSIC_JS_RUNTIME_VALUE
+    with _MUSIC_JS_RUNTIME_LOCK:
+        if _MUSIC_JS_RUNTIME_CHECKED:
+            return _MUSIC_JS_RUNTIME_VALUE
+        # Node.js 22 is the primary runtime for YouTube EJS in this deployment.
+        # Deno remains a compatibility fallback for environments that already
+        # provide it, but start.sh bootstraps Node 22 before importing this file.
+        node_candidate = os.getenv("NODE_BINARY", "").strip()
+        if not node_candidate or not Path(node_candidate).is_file():
+            node_candidate = shutil.which("node")
+        for runtime_name, executable, minimum in (
+            ("node", node_candidate, (22, 0, 0)),
+            ("deno", shutil.which("deno"), (2, 3, 0)),
+        ):
+            if not executable:
+                continue
+            try:
+                probe = subprocess.run(
+                    [executable, "--version"], capture_output=True, text=True,
+                    timeout=3, check=False,
+                )
+                version_text = (probe.stdout or probe.stderr or "").strip()
+                match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_text)
+                if probe.returncode == 0 and match:
+                    actual = tuple(int(part) for part in match.groups())
+                    if actual >= minimum:
+                        _MUSIC_JS_RUNTIME_VALUE = runtime_name
+                        break
+            except Exception:
+                continue
+        _MUSIC_JS_RUNTIME_CHECKED = True
+        return _MUSIC_JS_RUNTIME_VALUE
 # Audius is an additional lightweight source used primarily by live broadcast.
 # It can search the catalog and expose a streamable MP3 URL without first
 # downloading the whole song to Railway. The API supports read-only access;
@@ -205,25 +269,23 @@ AUDIUS_API_BASE = os.getenv("AUDIUS_API_BASE", "https://api.audius.co/v1").strip
 AUDIUS_API_KEY = os.getenv("AUDIUS_API_KEY", "").strip()
 AUDIUS_TIMEOUT = float(os.getenv("AUDIUS_TIMEOUT", "1.8"))
 AUDIUS_CACHE_TTL = float(os.getenv("AUDIUS_CACHE_TTL", "300"))
+# Jamendo adds a broad, legally streamable/downloadable Creative-Commons catalog.
+# A free application client_id is required; tracks are used only when the API
+# explicitly reports audiodownload_allowed=true.
+JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID", "").strip()
+JAMENDO_API_BASE = os.getenv("JAMENDO_API_BASE", "https://api.jamendo.com/v3.0").strip().rstrip("/")
+JAMENDO_TIMEOUT = float(os.getenv("JAMENDO_TIMEOUT", "7"))
 _MUSIC_SOURCE_SEMAPHORE = threading.BoundedSemaphore(8)
 _MUSIC_LOOKUP_THREAD = threading.Thread
 # Optional YouTube Netscape cookies supplied as a secret value or mounted file.
+# Inline cookies are written later, after DATA_DIR has been selected, to a stable
+# data directory rather than /tmp (which cleanup/host restarts may clear).
 YOUTUBE_COOKIES = os.getenv("YOUTUBE_COOKIES", "").strip()
+YOUTUBE_COOKIES_2 = (os.getenv("YOUTUBE_COOKIES_2") or os.getenv("YOUTUBE_COOKIES_SECOND") or "").strip()
 YOUTUBE_COOKIE_FILE = os.getenv("YOUTUBE_COOKIES_FILE", "").strip() or None
 # Optional bgutil PO-token provider endpoint. The provider plugin must be installed
 # and its server reachable from this process; a PO token may reduce YouTube 403s.
 YOUTUBE_POT_BASE_URL = os.getenv("YOUTUBE_POT_BASE_URL", "").strip().rstrip("/")
-if YOUTUBE_COOKIE_FILE and not Path(YOUTUBE_COOKIE_FILE).is_file():
-    YOUTUBE_COOKIE_FILE = None
-if not YOUTUBE_COOKIE_FILE and YOUTUBE_COOKIES:
-    try:
-        cookie_text = YOUTUBE_COOKIES.replace("\\n", "\n").replace("\\t", "\t")
-        if not cookie_text.startswith("# Netscape HTTP Cookie File"):
-            cookie_text = "# Netscape HTTP Cookie File\n" + cookie_text
-        YOUTUBE_COOKIE_FILE = "/tmp/youtube_cookies.txt"
-        Path(YOUTUBE_COOKIE_FILE).write_text(cookie_text, encoding="utf-8")
-    except Exception:
-        YOUTUBE_COOKIE_FILE = None
 
 # Spotify supplies catalog metadata and search, not downloadable full tracks.
 # The resolved title/artist is handed to the existing playable audio sources.
@@ -447,17 +509,22 @@ GAME_COMMANDS = {
     "lightning": "برق", "ruby": "ياقوت", "crash": "صدام", "detector": "كاشف", "guess who": "كاشف",
     "steal": "اسرق", "rob": "اسرق", "lookalike": "شبيه", "twin": "شبيه",
 }
-# Nine scheduled treasure/royal games. The artwork is stored in assets/treasures/.
+# Ten scheduled treasure/royal games. The artwork is stored in assets/treasures/.
 # Arabic and English aliases are normalized before lookup so hamza and ة/ه variants work.
-TIMED_TREASURE_ANNOUNCEMENT_INTERVAL_SECONDS = 10 * 60.0
+TIMED_TREASURE_ANNOUNCEMENT_INTERVAL_SECONDS = 300.0
+ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS = 120.0
+ROYAL_HUNT_APPEARANCE_DELAY_SECONDS = 2.0
+ROYAL_HUNT_ROUND_DURATION_SECONDS = ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
+ROYAL_HUNT_COOLDOWN_SECONDS = 60.0
+ROYAL_HUNT_CATCH_CHANCE_PERCENT = 20
 TIMED_TREASURE_GAMES = {
     "rare_diamond": {
         "title_ar": "💎 الألماس النادر", "title_en": "💎 Rare Diamond",
         "winner_ar": "🏆 الفائز بالألماس النادر", "winner_en": "🏆 Rare Diamond Winner",
         "join_ar": "تنقيب", "join_en": "mining",
         "aliases": ("تنقيب", "نقب", "rare diamond", "rare-diamond", "mining", "diamond mining"),
-        "players": 5, "prize": 100_000_000, "cycle": "classic",
-        "story_ar": "⛏️ بدأت مغامرة البحث عن الألماس النادر!",
+        "players": 5, "prize": 3_000_000_000, "cycle": "classic",
+        "story_ar": "💎 ومضة نادرة تشق الظلام… ألماسة واحدة تنتظر أسرع منقّب!",
         "story_en": "⛏️ The hunt for the rare diamond has begun!",
         "image": "rare_diamond_3d.png",
     },
@@ -466,8 +533,8 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 الفائز بكنز الذهب", "winner_en": "🏆 Gold Treasure Winner",
         "join_ar": "كنز", "join_en": "treasure",
         "aliases": ("كنز", "treasure", "gold treasure"),
-        "players": 5, "prize": 100_000_000, "cycle": "classic",
-        "story_ar": "🪙 ظهر كنز الذهب؛ أسرعوا للمشاركة!",
+        "players": 5, "prize": 3_000_000_000, "cycle": "classic",
+        "story_ar": "🪙 خريطة قديمة تقود إلى كنز الذهب… من يسبق الجميع؟",
         "story_en": "🪙 A gold treasure has appeared. Join the hunt!",
         "image": "gold_treasure_3d.png",
     },
@@ -476,8 +543,8 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 الفائز بجزيرة الكنز", "winner_en": "🏆 Treasure Island Winner",
         "join_ar": "جزيرة", "join_en": "island",
         "aliases": ("جزيرة", "island", "treasure island"),
-        "players": 5, "prize": 100_000_000, "cycle": "classic",
-        "story_ar": "🏴‍☠️ انطلقت الرحلة إلى جزيرة الكنز!",
+        "players": 5, "prize": 3_000_000_000, "cycle": "classic",
+        "story_ar": "🏝️ خريطة قديمة تقود إلى جزيرة الكنز… المغامرة بدأت!",
         "story_en": "🏴‍☠️ The voyage to Treasure Island has begun!",
         "image": "treasure_island_3d.png",
     },
@@ -486,8 +553,8 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 الفائز بصيد الثروة", "winner_en": "🏆 Fortune Hunt Winner",
         "join_ar": "ثروة", "join_en": "fortune",
         "aliases": ("ثروة", "fortune", "wealth hunt"),
-        "players": 5, "prize": 100_000_000, "cycle": "classic",
-        "story_ar": "💰 بدأت مطاردة الثروة والجائزة الكبرى!",
+        "players": 5, "prize": 3_000_000_000, "cycle": "classic",
+        "story_ar": "💰 انطلقت مطاردة الثروة! فرصة واحدة قد تغيّر رصيد الفائز الليلة!",
         "story_en": "💰 The fortune hunt for the grand prize is on!",
         "image": "fortune_hunt_3d.png",
     },
@@ -496,8 +563,8 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 الفائز بمنجم الأحجار النادرة", "winner_en": "🏆 Rare Gem Mine Winner",
         "join_ar": "منجم", "join_en": "gem mine",
         "aliases": ("منجم", "gem mine", "gemstone mine"),
-        "players": 5, "prize": 100_000_000, "cycle": "classic",
-        "story_ar": "⛏️ فُتح منجم الأحجار النادرة؛ استعدوا للتنقيب!",
+        "players": 5, "prize": 3_000_000_000, "cycle": "classic",
+        "story_ar": "⛏️ انفتح المنجم السري وظهرت أحجار نادرة… جهّزوا أدواتكم!",
         "story_en": "⛏️ The rare-gem mine is open. Get ready to dig!",
         "image": "gem_mine_3d.png",
     },
@@ -506,8 +573,8 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 الفائز باليشم الإمبراطوري", "winner_en": "🏆 Imperial Jade Winner",
         "join_ar": "يشم", "join_en": "jade",
         "aliases": ("يشم", "jade", "imperial jade"),
-        "players": 5, "prize": 100_000_000, "cycle": "classic",
-        "story_ar": "💚 ظهر اليشم الإمبراطوري النادر!",
+        "players": 5, "prize": 3_000_000_000, "cycle": "classic",
+        "story_ar": "💚 عُثر على أثر اليشم الإمبراطوري! أسرعوا قبل أن يختفي في أعماق الأرض!",
         "story_en": "💚 The rare Imperial Jade has appeared!",
         "image": "imperial_jade_3d.png",
     },
@@ -516,8 +583,8 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 منقذ الإمبراطور", "winner_en": "🏆 The Emperor's Savior",
         "join_ar": "طبيب", "join_en": "doctor",
         "aliases": ("طبيب", "doctor", "emperor doctor"),
-        "players": 7, "prize": 500_000_000, "cycle": "doctor",
-        "story_ar": "🩺 الإمبراطور مريض ويحتاج إلى طبيب ماهر لإنقاذه!",
+        "players": 7, "prize": 4_000_000_000, "cycle": "doctor",
+        "story_ar": "🚨 حالة طارئة في القصر! طبيب واحد فقط سينقذ الإمبراطور ويحصد الجائزة!",
         "story_en": "🩺 The Emperor is ill and needs a skilled doctor!",
         "image": "imperial_sickness_3d.jpg",
     },
@@ -526,8 +593,8 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 قائد الرادار والطيران", "winner_en": "🏆 Radar & Air-Strike Captain",
         "join_ar": "كابتن", "join_en": "captain",
         "aliases": ("كابتن", "captain", "radar", "flight attack"),
-        "players": 7, "prize": 500_000_000, "cycle": "royal",
-        "story_ar": "📡 رصد الرادار هجومًا جويًا؛ تولّوا القيادة!",
+        "players": 7, "prize": 4_000_000_000, "cycle": "royal",
+        "story_ar": "🚨 إنذار أحمر! رصد الرادار هجوماً جوياً… من يقود الدفاع وينقذ المدينة؟",
         "story_en": "📡 Radar detected an air strike. Take command!",
         "image": "flight_radar_3d.jpg",
     },
@@ -536,10 +603,20 @@ TIMED_TREASURE_GAMES = {
         "winner_ar": "🏆 بطل مطاردة القاتل المأجور", "winner_en": "🏆 Escaped Hitman Chase Winner",
         "join_ar": "أمن", "join_en": "police",
         "aliases": ("أمن", "امن", "police", "security", "chase"),
-        "players": 7, "prize": 500_000_000, "cycle": "royal",
-        "story_ar": "🚨 هرب قاتل مأجور من السجن؛ ساعدوا الأمن في القبض عليه!",
+        "players": 7, "prize": 4_000_000_000, "cycle": "royal",
+        "story_ar": "🚨 هرب أخطر قاتل مأجور! استدعاء عاجل للأمن… طاردوه قبل أن يختفي!",
         "story_en": "🚨 A hired killer escaped prison. Help security catch him!",
         "image": "mercenary_escape_3d.jpg",
+    },
+    "city_volcano_escape": {
+        "title_ar": "🌋 انفجار البركان في المدينة", "title_en": "🌋 Volcano Eruption in the City",
+        "winner_ar": "🏆 الناجي من البركان", "winner_en": "🏆 Volcano Survivor",
+        "join_ar": "هروب", "join_en": "escape",
+        "aliases": ("هروب", "escape", "volcano escape"),
+        "players": 5, "prize": 10_000_000_000, "prize_display": "10b", "cycle": "volcano",
+        "story_ar": "🌋 انفجر البركان فجأة والحمم تقترب من المدينة! خمسة فقط أمامهم فرصة للهرب… من سينجو؟",
+        "story_en": "🌋 The volcano erupted and lava is racing toward the city! Five players have one chance to escape. Who will survive?",
+        "image": "city_volcano_escape_3d.jpg",
     },
 }
 
@@ -820,15 +897,51 @@ BOT_MASTER = (os.getenv("BOT_MASTER") or os.getenv("MASTER_USERNAME") or "").str
 PRIMARY_BOT_ID = (os.getenv("PRIMARY_BOT_ID") or "").strip()
 INVITE_SENDER_NAME = os.getenv("INVITE_SENDER_NAME", "السفير").strip() or "السفير"
 GROUP_TO_JOIN = (os.getenv("GROUP_TO_JOIN") or os.getenv("FIRST_ROOM") or "").strip()
-# Startup room policy: normal bot deployments restore every room saved in
-# tracked_rooms.json plus GROUP_TO_JOIN after each connection/reconnection.
-# MASTER_SERVICE deployments retain their separate no-room behavior.
-AUTO_JOIN_ALL_ROOMS = (
-    os.getenv("AUTO_JOIN_ALL_ROOMS")
-    or os.getenv("JOIN_ALL_ROOMS")
-    or os.getenv("AUTO_JOIN_ROOMS")
-    or "on"
-).strip().casefold() in {"1", "true", "yes", "on", "enable", "enabled"}
+# The independent admin slash-invite experiment is disabled. The legacy `inv`
+# invitation path remains available and unchanged.
+SYSTEM_ADMIN_INVITES_ENABLED = False
+
+def _config_env_value(names, default=""):
+    """Prefer explicitly supplied host variables over project example defaults."""
+    names = tuple(names)
+    for name in names:
+        if name in _EXTERNAL_ENV_KEYS:
+            value = os.getenv(name)
+            if value is not None and str(value).strip():
+                return str(value).strip()
+    try:
+        local_values = dotenv_values(_ENV_BASE_DIR / ".env")
+    except Exception:
+        local_values = {}
+    for name in names:
+        value = local_values.get(name)
+        if value not in (None, ""):
+            return str(value).strip()
+    for name in names:
+        value = os.getenv(name)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return str(default)
+
+def _config_bool(value, default=False):
+    text = str(value if value is not None else "").strip().casefold()
+    if not text:
+        return bool(default)
+    if text in {"1", "true", "yes", "on", "enable", "enabled"}:
+        return True
+    if text in {"0", "false", "no", "off", "disable", "disabled"}:
+        return False
+    return bool(default)
+
+# AUTO_JOIN_ALL_ROOMS=1 restores all saved rooms; 0 restores GROUP_TO_JOIN only.
+# Legacy names remain supported; default to restoring saved rooms after restart.
+AUTO_JOIN_ALL_ROOMS = _config_bool(_config_env_value((
+    "AUTO_JOIN_ALL_ROOMS", "RESTORE_SAVED_ROOMS_ON_STARTUP",
+    "JOIN_ALL_ROOMS", "AUTO_JOIN_ROOMS",
+), default="1"), default=True)
+STARTUP_JOIN_ENABLED = _config_bool(
+    _config_env_value(("STARTUP_JOIN_ENABLED",), default="1"), default=True
+)
 # Global verification gate. OFF keeps all existing verified/VIP records intact,
 # but bypasses the requirement to be verified for commands that use the
 # verification gate. ON restores the normal verification requirement.
@@ -1019,6 +1132,180 @@ def _select_persistent_data_dir():
     return BASE_DIR / "data"
 
 DATA_DIR = _select_persistent_data_dir()
+
+# Keep cookie files in the persistent data directory and explicitly protect both
+# this file and any externally-mounted YOUTUBE_COOKIES_FILE from every cleanup.
+YOUTUBE_COOKIE_DIR = DATA_DIR / "secrets"
+YOUTUBE_PERSISTENT_COOKIE_FILE = YOUTUBE_COOKIE_DIR / "youtube_cookies.txt"
+_YOUTUBE_COOKIE_PROTECTED_PATHS = set()
+YOUTUBE_COOKIE_FILES = []
+_YOUTUBE_COOKIE_ROTATION_LOCK = threading.Lock()
+_YOUTUBE_COOKIE_ROTATION_INDEX = 0
+
+def _register_youtube_cookie_path(path):
+    try:
+        candidate = Path(path).expanduser().resolve(strict=False)
+        _YOUTUBE_COOKIE_PROTECTED_PATHS.add(candidate)
+    except Exception:
+        pass
+
+def _is_youtube_cookie_protected(path):
+    try:
+        candidate = Path(path).expanduser().resolve(strict=False)
+        for protected in tuple(_YOUTUBE_COOKIE_PROTECTED_PATHS):
+            if candidate == protected or candidate in protected.parents or protected in candidate.parents:
+                return True
+    except Exception:
+        return False
+    return False
+
+def _youtube_cookie_text_from_env(value):
+    text = str(value or "").replace("\\n", "\n").replace("\\t", "\t")
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not text.strip():
+        return ""
+    if not text.lstrip().startswith("# Netscape HTTP Cookie File"):
+        text = "# Netscape HTTP Cookie File\n" + text
+    return text
+
+
+def _youtube_cookie_rows_valid(text):
+    rows = []
+    malformed = 0
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or (line.startswith("#") and not line.startswith("#HttpOnly_")):
+            continue
+        fields = line.split()
+        if (
+            len(fields) == 7
+            and fields[1].upper() in ("TRUE", "FALSE")
+            and fields[2].startswith("/")
+            and fields[3].upper() in ("TRUE", "FALSE")
+            and fields[4].isdigit()
+            and bool(fields[5])
+        ):
+            rows.append(fields)
+        else:
+            malformed += 1
+    if malformed and not rows:
+        raise ValueError("cookie rows must have 7 Netscape fields (domain, flags, path, expiry, name, value)")
+    if malformed:
+        raise ValueError(f"found {malformed} malformed Netscape cookie row(s)")
+    return rows
+
+
+def _refresh_youtube_cookie_files():
+    """Write separate persistent Netscape jars for each configured account."""
+    global YOUTUBE_COOKIE_FILE, YOUTUBE_COOKIE_FILES, YOUTUBE_COOKIES, YOUTUBE_COOKIES_2
+    # Prefer hosting/platform secrets; use the project .env only as a local fallback.
+    try:
+        local_env = dotenv_values(_ENV_BASE_DIR / ".env")
+    except Exception:
+        local_env = {}
+    primary = (os.getenv("YOUTUBE_COOKIES") or local_env.get("YOUTUBE_COOKIES") or "").strip()
+    secondary = (os.getenv("YOUTUBE_COOKIES_2") or os.getenv("YOUTUBE_COOKIES_SECOND")
+                 or local_env.get("YOUTUBE_COOKIES_2") or local_env.get("YOUTUBE_COOKIES_SECOND") or "").strip()
+    YOUTUBE_COOKIES, YOUTUBE_COOKIES_2 = primary, secondary
+
+    configured = []
+    for account_number in range(1, 11):
+        if account_number == 1:
+            label = "YOUTUBE_COOKIES"
+            raw_value = primary or os.getenv("YOUTUBE_COOKIES_1") or local_env.get("YOUTUBE_COOKIES_1") or ""
+        elif account_number == 2:
+            label = "YOUTUBE_COOKIES_2"
+            raw_value = secondary
+        else:
+            label = f"YOUTUBE_COOKIES_{account_number}"
+            raw_value = os.getenv(label) or local_env.get(label) or ""
+        raw_value = str(raw_value or "").strip()
+        if raw_value:
+            configured.append((account_number, label, raw_value))
+
+    # A mounted cookie file is supported as a single-account configuration.
+    if not configured and YOUTUBE_COOKIE_FILE and Path(YOUTUBE_COOKIE_FILE).is_file():
+        _register_youtube_cookie_path(YOUTUBE_COOKIE_FILE)
+        YOUTUBE_COOKIE_FILES = [str(Path(YOUTUBE_COOKIE_FILE).resolve())]
+        return YOUTUBE_COOKIE_FILE, 0, "mounted"
+
+    if not configured:
+        raise ValueError("No YouTube cookie variables configured")
+
+    account_jars = []
+    for account_number, label, raw_value in configured:
+        text = _youtube_cookie_text_from_env(raw_value)
+        rows = _youtube_cookie_rows_valid(text)
+        if not rows:
+            raise ValueError(label + " is empty or not Netscape format")
+        account_jars.append((account_number, label, rows))
+
+    YOUTUBE_COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+    new_paths = []
+    total_rows = 0
+    for account_number, label, rows in account_jars:
+        destination = YOUTUBE_COOKIE_DIR / f"youtube_cookies_{account_number}.txt"
+        temporary = destination.with_suffix(".txt.new")
+        content = f"# Netscape HTTP Cookie File\n# Private cookie jar for {label}\n"
+        content += "".join("\t".join(fields[:7]) + "\n" for fields in rows)
+        temporary.write_text(content, encoding="utf-8", newline="\n")
+        temporary.chmod(0o600)
+        temporary.replace(destination)
+        try:
+            destination.chmod(0o600)
+        except OSError:
+            pass
+        path = str(destination.resolve())
+        _register_youtube_cookie_path(path)
+        new_paths.append(path)
+        total_rows += len(rows)
+
+    # Remove the previous merged jar and stale numbered jars only after every
+    # configured account has been validated and written successfully.
+    retained = {Path(path).resolve() for path in new_paths}
+    for old_path in [YOUTUBE_PERSISTENT_COOKIE_FILE, *YOUTUBE_COOKIE_DIR.glob("youtube_cookies_*.txt")]:
+        try:
+            if old_path.resolve() not in retained:
+                old_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    YOUTUBE_COOKIE_FILES = new_paths
+    YOUTUBE_COOKIE_FILE = new_paths[0]
+    return YOUTUBE_COOKIE_FILE, total_rows, "inline"
+
+
+def _next_youtube_cookie_file():
+    """Return the next configured account jar in thread-safe round-robin order."""
+    global _YOUTUBE_COOKIE_ROTATION_INDEX
+    files = tuple(path for path in YOUTUBE_COOKIE_FILES if Path(path).is_file())
+    if not files:
+        return None
+    with _YOUTUBE_COOKIE_ROTATION_LOCK:
+        selected = files[_YOUTUBE_COOKIE_ROTATION_INDEX % len(files)]
+        _YOUTUBE_COOKIE_ROTATION_INDEX = (_YOUTUBE_COOKIE_ROTATION_INDEX + 1) % len(files)
+        return selected
+
+
+
+try:
+    # Always refresh once at startup: cookie values may exist only in the
+    # project's .env file (dotenv_values fallback), not in os.environ.
+    # The previous conditional checked os.environ only and therefore skipped
+    # valid .env cookies until the master manually ran the update command.
+    _refresh_youtube_cookie_files()
+except Exception as _cookie_setup_error:
+    # Keep a configured mounted cookie file if it is readable; otherwise leave
+    # the list empty and let diagnostics report the precise missing condition.
+    if YOUTUBE_COOKIE_FILE and Path(YOUTUBE_COOKIE_FILE).is_file():
+        try:
+            _register_youtube_cookie_path(YOUTUBE_COOKIE_FILE)
+            YOUTUBE_COOKIE_FILES = [str(Path(YOUTUBE_COOKIE_FILE).resolve())]
+        except Exception:
+            YOUTUBE_COOKIE_FILE = None
+    else:
+        YOUTUBE_COOKIE_FILE = None
+    print("[YOUTUBE_COOKIES] persistent cookie setup failed:", type(_cookie_setup_error).__name__, flush=True)
+
 MUSIC_LIBRARY_DIR = DATA_DIR / "music_library"
 MUSIC_CACHE_DIR = DATA_DIR / "music_cache"
 try:
@@ -1264,11 +1551,16 @@ DEBUG = os.getenv("DEBUG", "0") == "1"
 # or to the persistent runtime log. Set QUIET_MODE=0 and DEBUG=1 temporarily
 # only when troubleshooting is needed.
 QUIET_MODE = os.getenv("QUIET_MODE", "1").strip() == "1"
-# Room chat is high-volume and must never be copied into the host/runtime log.
-# Keep this opt-in for short, controlled debugging only.
-LOG_ROOM_MESSAGES = os.getenv("LOG_ROOM_MESSAGES", "0").strip() == "1"
+# Room-chat content is recorded for diagnosis. Set LOG_ROOM_MESSAGES=0 to disable.
+LOG_ROOM_MESSAGES = os.getenv("LOG_ROOM_MESSAGES", "1").strip() == "1"
 # Runtime room-event diagnostics are disabled by default. Set ROOM_EVENT_DEBUG=1 only while debugging.
 ROOM_EVENT_DEBUG = os.getenv("ROOM_EVENT_DEBUG", "0").strip() == "1"
+# Trace room membership and transport control events without logging chat bodies,
+# private-message text, credentials, or authentication headers.
+ROOM_CONNECTION_TRACE = os.getenv("ROOM_CONNECTION_TRACE", "1").strip() == "1"
+# The user requested no voluntary room departures. The server can still close
+# the WebSocket; reconnect/bootstrap restores the configured room.
+PREVENT_ROOM_LEAVE = True
 
 # Automatic runtime cleanup. This never touches DATA_DIR/persistent JSON state.
 CLEANUP_INTERVAL_SECONDS = max(300, int(os.getenv("CLEANUP_INTERVAL_SECONDS", "3600")))
@@ -1443,6 +1735,10 @@ def _ws_inbound_payload_limit():
 def _is_normal_ws_close_reason(reason):
     """Return True for ordinary peer/TCP closes that should reconnect quietly."""
     value = str(reason or "").casefold()
+    # A normal close code can still carry an actionable server reason such as
+    # timeout_error; do not suppress that as an ordinary idle disconnect.
+    if "timeout_error" in value:
+        return False
     return any(
         marker in value
         for marker in (
@@ -3347,10 +3643,10 @@ def _looks_like_bot_command(text):
     prefixes = (
         "sa@", "sav@", "bom@", "aax2@", "ax2@", "ax1@", "aax@", "ax@", "صمم صورتي", "انشر صورتي", "انشر اسمي", "اسم ", "work", "salary", "عمل", "راتبي", ".sa ", ".aa", "vi@", "vip@", "unvip@", "uns@", "ازالة توثيق@", "إزالة توثيق@", "سحب التوثيق@", "إضافة ماستر@", "اضافة ماستر@", "سحب ماستر@", "إزالة ماستر@",
         ".u", "b@", "bl@", "k@", "u@", "ub@", "m@", "member ", "a@", "o@", "ban ", "kick ", "unban ", "admin ", "owner ", "ادمن", "طرد", "حظر", "اونر", "أونر", "عضو", "ماستر", "ماستر توثيق",
-        "mas@", "umas@", "vipmas@", "unvipmas@", "-vipmas@", "l@vipmas", "ربح@", "سحب ربح@", "-ربح@", "umas@", "mvip@", "umvip@", "l@mvip", "l@mas", "l@vipmas", "vipmas@", "unvipmas@", "-vipmas@", "ربح@", "سحب ربح@", "-ربح@", "sb@", "ts@", "i@", "inv", "دعوات", "دعوه ", "دعوة ", "invite", "رساله ", "mvip@", "umvip@", "l@mvip", "l@mas", "خروج",
-        "say ", "قل ", "دخول@", "join@", "play ", "music ", "song ", "post@", "publish@", "protection", "enable protection", "disable protection", "رساله ", "تحويل للكل@", "خاص@", "رسالة@", "رساله خاص@", "broadcast@", "رسالهغرف@", "رسالةغرف@", "رساله غرفه@", "رسالة غرفه@", "مشاركه ", "مشاركة ", ".تشغيل ", "بث ", "help", "a1", "a2", "a3", "a4", "a5", "a6", "ns", "التالي", "القائمة التالية", "next", "اوامر", "المسترات", "نقاطي", "نقاط ", "points", "points ", "توب", "توب المراهنين", "توب رهان", "كمين", "الكمين", "top", "ملياري", "مليارات", "مليوني", "ملايين", "هدايا", "gifts", "gv", "sher@", "فتح المليون", "غلق المليون", "فتح مليار", "غلق مليار", "فتح المليار", "غلق المليار", "فحص صورة المليار", "فحص صوره المليار", "فحص_صورة_المليار", "فحص سهم", "فحص الماسه",
+        "mas@", "umas@", "vipmas@", "unvipmas@", "-vipmas@", "l@vipmas", "ربح@", "سحب ربح@", "-ربح@", "umas@", "mvip@", "umvip@", "l@mvip", "l@mas", "l@vipmas", "vipmas@", "unvipmas@", "-vipmas@", "ربح@", "سحب ربح@", "-ربح@", "sb@", "ts@", "i@", "inv", "دعوات", "دعوات نظام", "دعوات النظام", "دعوه ", "دعوة ", "invite", "رساله ", "mvip@", "umvip@", "l@mvip", "l@mas", "خروج",
+        "say ", "قل ", "دخول@", "join@", "play ", "music ", "song ", "post@", "publish@", "protection", "enable protection", "disable protection", "رساله ", "تحويل للكل@", "خاص@", "رسالة@", "رساله خاص@", "broadcast@", "رسالهغرف@", "رسالةغرف@", "رساله غرفه@", "رسالة غرفه@", "مشاركه ", "مشاركة ", ".تشغيل ", "بث ", "help", "a1", "a2", "a3", "a4", "a5", "a6", "ns", "التالي", "القائمة التالية", "next", "اوامر", "المسترات", "نقاطي", "نقاط ", "points", "points ", "توب", "توب المراهنين", "توب رهان", "كمين", "الكمين", "top", "ملياري", "مليارات", "مليوني", "ملايين", "هدايا", "gifts", "gv", "sher@", "فتح المليون", "غلق المليون", "فتح مليار", "غلق مليار", "فتح المليار", "غلق المليار", "فحص صورة المليار", "فحص صوره المليار", "فحص_صورة_المليار", "فحص سهم", "فحص الماسه", "فحص بركان",
         "العاب", "ألعاب", "لعب", "تسليه", "تسلية", "زواج", "زوجه", "تحدي", "لغز", "مزاج", "حظ", "حظ يا نصيب", "نرد", "بورصه", "بورصة", "بورصتي", "my stock history", "my stock market", "سلفني", "سدد سلفتي", "سدد سلفه", "سدد@", "نسبة مزاد", "loan", "محفظة", "محفظه", "محفظتي", "wallet", "portfolio", "my wallet", "بنك", "تخمين", "سؤال", "حجر", "ورق", "مقص", "مليار", "بنك مليون", "ثعبان", "snake", "سناكي", "لودو", "ludo", "انضمام", "join", "rool", "roll", "مراهنة@", "مراهنه@", "رهان@", "مضاربة@", "استثمار@", "حظي@", "زرع", "حصانه", "حصانة", "عملة", "عجلة", "صندوق", "كوب", "كأس", "طاولة", "اونو", "وحش", "بركان", "طائر", "نجم", "حصانة", "فيس", "سنارة", "سناره", "برق", "ياقوت", "صدام", "كاشف", "اسرق", "بوست", "انشر", "تشغيل الحماية", "تشغيل الحمايه", "إيقاف الحماية", "ايقاف الحماية", "mr@", "mbp@",
-        "+sr@", "sr@", "swc", "خاص@", "رسالة@", "broadcast@", "mf@", "+mf@", "-mf@", "l@mf", "l@sr", "l@mbp", "l@a", "l@m", "l@o", "l@b", "is@", "mbp@", "clear@mf", "دخول الكل", "دخولكل", "اضف لملف الغرف", "أضف لملف الغرف", "تشغيل الدعوات", "ايقاف الدعوات", "إيقاف الدعوات", "تشغيل الالعاب", "تشغيل الألعاب", "ايقاف الالعاب", "إيقاف الالعاب", "ايقاف الألعاب", "إيقاف الألعاب", "s@", "صورتي", "صورتك", "my picture", "my photo", "picture me", "سهم", "arrow", "الماسه", "diamond", "ماستي", "صيدي", "توب الماسه", "توب شوت", "بيع@", "بيع ", "sell@", "sell ", ".صوره", ".صوره@", "شبيه@", "شبيه ", "شبيهك@", "شبيهك ",
+        "+sr@", "sr@", "swc", "خاص@", "رسالة@", "broadcast@", "mf@", "+mf@", "-mf@", "l@mf", "l@sr", "l@mbp", "l@a", "l@m", "l@o", "l@b", "is@", "mbp@", "clear@mf", "دخول الكل", "دخولكل", "اضف لملف الغرف", "أضف لملف الغرف", "تشغيل الدعوات", "ايقاف الدعوات", "إيقاف الدعوات", "تشغيل الالعاب", "تشغيل الألعاب", "ايقاف الالعاب", "إيقاف الالعاب", "ايقاف الألعاب", "إيقاف الألعاب", "s@", "صورتي", "صورتك", "my picture", "my photo", "picture me", "سهم", "arrow", "الماسه", "diamond", "ماستي", "صيدي", "هروب", "escape", "volcano escape", "فحص بركان", "توب الماسه", "توب شوت", "بيع@", "بيع ", "sell@", "sell ", ".صوره", ".صوره@", "شبيه@", "شبيه ", "شبيهك@", "شبيهك ",
         ".دخول غرفي", "دخول غرفي", "دخولغرفي", "my rooms", "start verification", "stop verification", "تشغيل التوثيق", "إيقاف التوثيق", "ايقاف التوثيق",
     )
     prefixes = prefixes + (
@@ -3463,7 +3759,7 @@ def _looks_like_admin_command(text):
     prefixes = (
         ".u", "vi", "vi@", "vip", "vip@", "unvip@", "uns@", "ازالة توثيق@", "إزالة توثيق@", "سحب التوثيق@", "mas@", "umas@", "إضافة ماستر@", "اضافة ماستر@", "سحب ماستر@", "إزالة ماستر@", "sb@", "ts@",
         "b@", "bl@", "k@", "u@", "ub@", "m@", "member ", "a@", "o@", "ban ", "kick ", "unban ", "admin ", "owner ", "ادمن", "طرد", "حظر", "اونر", "أونر", "عضو", "ماستر", "ماستر توثيق", "msb@", "-sb@",
-        "i@", "inv", "دعوات", "دعوه ", "دعوة ", "invite", "protection", "enable protection", "disable protection", "mvip@", "umvip@", "l@mvip", "l@mas", "l@vipmas", "vipmas@", "unvipmas@", "-vipmas@", "ربح@", "سحب ربح@", "-ربح@", "خروج", "say ", "قل ", "بوست", "انشر", "+sr@", "sr@",
+        "i@", "inv", "دعوات", "دعوات نظام", "دعوات النظام", "دعوه ", "دعوة ", "invite", "protection", "enable protection", "disable protection", "mvip@", "umvip@", "l@mvip", "l@mas", "l@vipmas", "vipmas@", "unvipmas@", "-vipmas@", "ربح@", "سحب ربح@", "-ربح@", "خروج", "say ", "قل ", "بوست", "انشر", "+sr@", "sr@",
         "swc", "mf@", "+mf@", "l@a", "l@m", "l@o", "l@b", "is@", "-mf@", "l@mf", "l@sr", "l@mbp", "l@a", "l@m", "l@o", "l@b", "is@", "mbp@", "clear@mf", "amf@", "l@mfb", "mr@", "دخول الكل", "حماية", "حمايه", "حماية الغرفة", "حمايه الغرفه", "تشغيل الحماية", "تشغيل الحمايه", "إيقاف الحماية", "ايقاف الحماية", "إيقاف الحمايه", "ايقاف الحمايه", "تشغيل الدعوات", "ايقاف الدعوات", "إيقاف الدعوات", "تشغيل الالعاب", "تشغيل الألعاب", "ايقاف الالعاب", "إيقاف الالعاب", "ايقاف الألعاب", "إيقاف الألعاب", "فتح المليون", "غلق المليون", "فتح مليار", "غلق مليار", "فتح المليار", "غلق المليار", "s@", "توثيق الكل", "وثق الكل", "verify", "سجل الغرفه", "سجل الغرفة",
     )
     prefixes = prefixes + ("room message@", "فحص اسم", "اصلاح اسم", "إصلاح اسم", "تعديل اسم", "تعديل الاسم", "حذف اسم", "حذفاسم", "حذف تصحيح اسم", "حذف تصحيح الاسم", "حذف تصحييح اسم", "حذف تصحييح الاسم")
@@ -4068,19 +4364,17 @@ def _schedule_game_levels_snapshot():
     threading.Thread(target=worker, daemon=True, name="game-levels-snapshot").start()
 
 
-def _game_welcome(username, room):
+def _game_welcome(username, room, *, force=False, is_master=False):
     _level, _label, plays = _game_level_info(username)
-    if plays < 100:
+    if plays < 150 and not force:
         return None
     _category_index, level, category, label, symbol, plays = _game_level_details_from_plays(plays)
-    return (f"🎮 @{username} عاد • {category} • {label}\n"
+    heading = f"👑 الماستر @{username}" if is_master else f"🎮 @{username} عاد"
+    return (f"{heading} • {category} • {label}\n"
             f"🏅 مستوى الألعاب: {level} • 🎯 {plays} لعبة\n{symbol * level}")
 
 
 def _join_welcome_message(username, room, custom_welcome_enabled=True, custom_welcome=None):
-    # All members use the same welcome flow, regardless of VIP/master role.
-    # No role-specific VIP greeting and no custom-welcome exclusion.
-    _level, _label, plays = _game_level_info(username)
     prefix = ""
     if custom_welcome_enabled and isinstance(custom_welcome, dict) and custom_welcome.get("message"):
         prefix = (
@@ -4088,10 +4382,24 @@ def _join_welcome_message(username, room, custom_welcome_enabled=True, custom_we
             .replace("{username}", username)
             .replace("{room}", room)
         )
-    level_welcome = _game_welcome(username, room)
+
+    # The owner and appointed masters always use the game-level greeting.
+    # This takes priority over VIP styling, including when their play count is
+    # still below the normal 150-game threshold.
+    is_master = _is_master_name(username)
+    level_welcome = _game_welcome(username, room, force=is_master, is_master=is_master)
     if level_welcome:
-        return f"{prefix}\\n\\n{level_welcome}" if prefix else level_welcome
-    return prefix or None
+        return f"{prefix}\n\n{level_welcome}" if prefix else level_welcome
+
+    # Below 150 games, use the VIP-style welcome for every joining player.
+    # This is only a greeting style; it does not grant VIP permissions.
+    _level, _label, plays = _game_level_info(username)
+    vip_welcome = (
+        f"👑 أهلاً وسهلاً بعودتك @{username} في استقبال VIP\n"
+        f"🎮 عدد ألعابك: {plays} • بقي {max(0, 150 - plays)} لعبة لترحيب المستويات\n"
+        f"🏠 الغرفة: {room}"
+    )
+    return f"{prefix}\n\n{vip_welcome}" if prefix else vip_welcome
 
 
 def _record_game(username, game_key, points_delta=0, stake=0):
@@ -4819,7 +5127,8 @@ def _set_points_balance(username, balance, *, actor=""):
 
 
 def _transfer_points(sender, target, amount, *, reason="transfer", allow_alias_source=True,
-                     require_exact_target=True, create_target_if_missing=False):
+                     require_exact_target=True, create_target_if_missing=False,
+                     block_if_loan=False):
     """Move points and append the audit entry in the same points.json commit."""
     amount = int(amount)
     if amount <= 0:
@@ -4838,6 +5147,12 @@ def _transfer_points(sender, target, amount, *, reason="transfer", allow_alias_s
             return {"ok": False, "error": "sender_not_found"}, False
         source_key, source_item = source
         target_key, target_item = destination
+        outstanding_loan = max(0, int(source_item.get("loan_debt", 0) or 0))
+        if block_if_loan and outstanding_loan > 0:
+            return {
+                "ok": False, "error": "outstanding_loan",
+                "loan_debt": outstanding_loan,
+            }, False
         if source_key == target_key:
             return {"ok": False, "error": "same_account"}, False
         source_balance = _points_balance(source_item)
@@ -5814,26 +6129,29 @@ def _default_help_sections():
     """Complete help catalog. ``ns`` advances only inside the opened category."""
     return {
         1: [
-            '📋 أوامر الإدارة — 1 | الحظر والطرد\n━━━━━━━━━━━━\nk@اسم — طرد عضو\nkick اسم — طرد عضو\nb@اسم — حظر عضو\nban اسم — حظر عضو\nub@اسم — فك الحظر\nu@اسم — فك الحظر\nunban اسم — فك الحظر\n.u — تراجع عن آخر إجراء للبوت',
-            '📋 أوامر الإدارة — 2 | الرتب\n━━━━━━━━━━━━\nm@اسم — منح عضوية\na@اسم — تعيين إداري\nadmin اسم — تعيين إداري\no@اسم — تعيين أونر/مالك\nowner اسم — تعيين أونر/مالك\n+صانع@اسم — إضافة صانع للغرفة\n-صانع@اسم — سحب صانع للغرفة\nصانعي — عرض صانعي الغرفة\nl@mas — عرض الماسترات\nmas@اسم — إضافة ماستر\numas@اسم — سحب ماستر\nvipmas@اسم — إضافة ماستر كامل\n-vipmas@اسم — سحب ماستر كامل\nunvipmas@اسم — سحب ماستر كامل\nl@vipmas — قائمة الماسترات الكاملة',
-            '📋 أوامر الإدارة — 3 | التوثيق وVIP\n━━━━━━━━━━━━\nvi@اسم — توثيق مستخدم\nuns@اسم — سحب التوثيق\nسحب التوثيق@اسم — سحب التوثيق\nإزالة توثيق@اسم — سحب التوثيق\nتوثيق الكل — توثيق كل الأعضاء\nvi — عدد الموثقين\nvip@اسم — منح VIP\nunvip@اسم — سحب VIP\nvip — عدد أعضاء VIP\nmvip@اسم — إضافة ماستر توثيق\numvip@اسم — سحب ماستر توثيق\nl@mvip — عرض ماسترات التوثيق',
-            '📋 أوامر الإدارة — 4 | التوثيق والحماية\n━━━━━━━━━━━━\nتشغيل التوثيق — تشغيل نظام التوثيق\nإيقاف التوثيق — إيقاف نظام التوثيق\nحماية@اسم_الغرفة — قائمة الحماية الخاصة بالماستر\nتشغيل/إيقاف الحماية — إعداد عام للغرفة\nحالة الحماية — عرض الحالة\nحمايه البوت — حماية داخلية للبوت\nالمحظورين — المحظورون داخل البوت',
-            '📋 أوامر الإدارة — 5 | الفلتر والنشر\n━━━━━━━━━━━━\nmf@on — تشغيل فلتر الكلمات\nmf@off — إيقاف فلتر الكلمات\n+mf@كلمة — إضافة كلمة للفلتر\n-mf@كلمة — حذف كلمة من الفلتر\nl@mf — عرض كلمات الفلتر\nclear@mf — مسح كلمات الفلتر\nl@mfb — عرض المحظورين بسبب الفلتر\nl@mbp — عرض الممنوعين من النشر\nmbp@اسم — فك منع النشر\namf@اسم — استثناء مستخدم من حظر الفلتر',
-            '📋 أوامر الإدارة — 6 | أوامر النظام والتشخيص\n━━━━━━━━━━━━\nحالة البوت — حالة الاتصال\nرام / cpu — الموارد\nمالذي يؤخرك — تشخيص تأخر الرد (لماستر المتغيرات فقط)\nفحص الماس — فحص ألماسة تجريبية داخل الغرفة\nتنظيف — حذف الملفات المؤقتة\nنسخ احتياطي — إنشاء نسخة\nإعادة تشغيل البوت — إعادة تشغيل الخدمة\nتشغيل الماستر / إيقاف الماستر / حالة الماستر\nتشغيل/إيقاف الدعوات\nتشغيل/إيقاف الألعاب\nفحص صورة المليون / فحص صورة المليار — معاينة داخل الغرفة\nفحص سهم — معاينة بطاقة فوز التنين الملكي باسم وصورة BOT_MASTER\nفحص الماسه — معاينة بطاقة فوز الألماسة الملكية باسم وصورة BOT_MASTER',
-            '📋 أوامر الإدارة — 7 | النقاط وسجلاتها\n━━━━━━━━━━━━\nmsb@اسم@عدد — إضافة نقاط من الماستر في الخاص\n-sb@اسم@عدد — خصم نقاط (الماستر الكامل في الخاص)\nربح@اسم — 3 انتصارات ثم خسارة في رهانات المستخدم\n-ربح@اسم — إلغاء التحكم بنتائج رهاناته\nسحب ربح@اسم — إيقاف التحكم بنتائج رهاناته\nts@اسم@عدد — استبدال رصيد المستخدم بدل رصيده القديم\nتحويل للكل@عدد — تحويل جماعي للمستخدمين الموجودين في الغرف\nسجل التحويل — عرض سجل عمليات النقاط\nسدد@اسم — سداد سلفة مستخدم بالكامل من رصيده\nنسبة مزاد 4 — ضبط ربح/خسارة استرداد المزاد إلى 4% (لماستر)\nسجل تحويل@اسم — عرض التحويلات إلى مستخدم\n\nمثال التسوية:\nts@ahmd555@5000',
-            '📋 أوامر الإدارة — 8 | الغرف والقوائم\n━━━━━━━━━━━━\nغرفي / myrooms — عرض الغرف المتصلة\nدخول الكل / دخولكل — دخول الغرف المحفوظة\nاضف لملف الغرف — حفظ الغرف الحالية\nجلب غرف السيرفر — طلب قائمة الغرف\ninv / دعوات / invite — جلب أعضاء الغرفة\ns@اسم — البحث عن اسم في الغرف\nis@اسم — عرض وجود المستخدم ورتبته المحلية\nl@a — قائمة الإداريين\nl@m — قائمة الأعضاء\nl@o — قائمة الأونرات\nl@b — قائمة المحظورين\nl@all — عرض قوائم الغرفة بالتتابع',
-            '📋 أوامر الإدارة — 9 | إعدادات وقوائم إضافية\n━━━━━━━━━━━━\namf@اسم / -amf@اسم — إضافة/سحب استثناء الفلتر\nl@amf — عرض مستثني الفلتر\nl@mfb — عرض المحظورين بسبب الفلتر\nl@mbp — عرض الممنوعين من النشر\nmr@عدد — ضبط حد تكرار الأوامر\nsf@on / sf@off — إعداد فلتر أمان الغرفة\nl@mas — عرض الماسترات\nl@mvip — عرض ماسترات التوثيق\n📌 تستخدم ns للتنقل حتى آخر قائمة.',
+            '📋 أوامر الإدارة — 1 | الحظر والطرد\n━━━━━━━━━━━━\nk@اسم — طرد عضو\nkick اسم — طرد عضو\nb@اسم — حظر عضو\nban اسم — حظر عضو\nub@اسم — فك الحظر\nu@اسم — فك الحظر\nunban اسم — فك الحظر\n.u — للماستر: فك أحدث حظر مؤكد نفذه البوت في هذه الغرفة فقط',
+            '📋 أوامر الإدارة — 2 | الرتب\n━━━━━━━━━━━━\nm@اسم — منح عضوية\na@اسم — تعيين مشرف\nadmin اسم — تعيين مشرف\no@اسم — تعيين أونر/مالك\no@اسم الغرفة@اسم المستخدم — تعيين أونر من الخاص (الماستر الأساسي)\na@اسم الغرفة@اسم المستخدم — تعيين مشرف من الخاص (الماستر الأساسي)\nm@اسم الغرفة@اسم المستخدم — منح عضوية من الخاص (الماستر الأساسي)\nowner اسم — تعيين أونر/مالك\n+صانع@اسم / اضف صانع@اسم / أضف صانع@اسم / صانع@اسم — إضافة صانع\n-صانع@اسم / حذف صانع@اسم / ازالة صانع@اسم / إزالة صانع@اسم — سحب صانع\nصانعي / صناع / صانعي الغرفة / صناع الغرفة / صانع الغرفة / creators — عرض القائمة\nl@mas — عرض الماسترات\nmas@اسم — إضافة ماستر\numas@اسم / umas اسم / سحب ماستر@اسم / إزالة ماستر@اسم — سحب ماستر\nإضافة ماستر@اسم / اضافة ماستر@اسم / mas@اسم — إضافة ماستر (الماستر الأساسي)\nvipmas@اسم — إضافة ماستر كامل (المالك الأساسي في الخاص)\n-vipmas@اسم / unvipmas@اسم — سحب ماستر كامل (المالك الأساسي في الخاص)\nl@vipmas — قائمة الماسترات الكاملة (الماستر الأساسي)',
+            '📋 أوامر الإدارة — 3 | التوثيق وVIP\n━━━━━━━━━━━━\nvi@اسم — توثيق مستخدم\nuns@اسم — سحب التوثيق\nسحب التوثيق@اسم — سحب التوثيق\nإزالة توثيق@اسم — سحب التوثيق\nتوثيق الكل / وثق الكل / verifyall / verify_all / vi@all / vi@الكل — توثيق الأعضاء المعروفين\nvi / الموثقين / الموثقون / الموثقين؟ — عدد الموثقين\nvip@اسم — منح VIP\nunvip@اسم — سحب VIP\nvip / vips / حسابات vip / قائمة vip — عدد/قائمة أعضاء VIP\nmvip@اسم — إضافة ماستر توثيق\numvip@اسم — سحب ماستر توثيق\nl@mvip — عرض ماسترات التوثيق',
+            '📋 أوامر الإدارة — 4 | التوثيق والحماية\n━━━━━━━━━━━━\nتشغيل التوثيق — تشغيل نظام التوثيق\nإيقاف التوثيق — إيقاف نظام التوثيق\nحماية@اسم_الغرفة / حمايه / حماية الغرفة / حمايه الغرفه / protection / room protection — قائمة الحماية (الماستر الأساسي بالخاص أو مدير/صانع الغرفة داخلها)\nتشغيل/إيقاف الحماية / enable protection / disable protection — إعداد الحماية للغرفة\nحمايه البوت — حماية داخلية للبوت\nالمحظورين — المحظورون داخل البوت',
+            '📋 أوامر الإدارة — 5 | الفلتر والنشر\n━━━━━━━━━━━━\nmf@on — تشغيل فلتر الكلمات\nmf@off — إيقاف فلتر الكلمات\n+mf@كلمة — إضافة كلمة للفلتر\n-mf@كلمة — حذف كلمة من الفلتر\nl@mf — عرض كلمات الفلتر\nclear@mf — مسح كلمات الفلتر\nl@mfb — عرض المحظورين بسبب الفلتر\nl@mbp — عرض الممنوعين من النشر\nmbp@اسم — فك منع النشر\namf@اسم / +amf@اسم — إضافة استثناء فلتر\n-amf@اسم — سحب استثناء\nl@amf — عرض الاستثناءات',
+            '📋 أوامر الإدارة — 6 | أوامر النظام والتشخيص\n━━━━━━━━━━━━\nحالة البوت / حاله البوت / status / bot status — حالة النظام والخدمات\nرام / cpu / الموارد / حالة الموارد / حاله الموارد / resource status — الموارد\nمالذي يؤخرك — تشخيص تأخر الرد (لماستر المتغيرات فقط)\nفحص الماس — فحص ألماسة تجريبية داخل الغرفة\nفتح الماسة / فتح سهم — فتح تدفق الصيد (مرة لكل مشارك في الجولة)\nإغلاق الماسة / إغلاق سهم — إيقاف التدفق والعودة لفائز واحد في الجولة\nفتح المليون / غلق المليون / فتح مليار / غلق مليار / فتح المليار / غلق المليار — ألعاب الجوائز\nتنظيف — حذف الملفات المؤقتة\nنسخ احتياطي / نسخه احتياطيه / backup / full backup — نسخة احتياطية\nإعادة تشغيل البوت / إعادة تشغيل المنصة / restart / restart bot / restart platform — إعادة تشغيل الخدمة\nسجل / السجل / ارسل السجل / إرسال السجل / ارسال اللوق / send log / log — إرسال السجل\nتشغيل الماستر / إيقاف الماستر / حالة الماستر\nتشغيل/إيقاف الدعوات\nتشغيل/إيقاف الألعاب\nفحص صورة المليون / فحص صورة المليار — معاينة داخل الغرفة\nفحص سهم — معاينة بطاقة فوز التنين الملكي باسم وصورة BOT_MASTER\nفحص الماسه — معاينة بطاقة فوز الألماسة الملكية باسم وصورة BOT_MASTER\nsf@on / sf@off — تشغيل/إيقاف نتائج الألعاب في الغرفة\nفحص بركان — معاينة بطاقة البركان\nتشغيل/إيقاف الدعوات والألعاب: الماستر الأساسي؛ التحكم المحلي بالألعاب وفق صلاحيات الغرفة\nتصدير المتغيرات وضبط كلمة مرورها: الماستر الأساسي في الخاص',
+            '📋 أوامر الإدارة — 7 | النقاط وسجلاتها\n━━━━━━━━━━━━\nmsb@اسم@عدد — إضافة نقاط من الماستر في الخاص\n-sb@اسم@عدد — خصم نقاط (الماستر الأساسي في الخاص)\nربح@اسم — 3 انتصارات ثم خسارة في رهانات المستخدم\n-ربح@اسم — إلغاء التحكم بنتائج رهاناته\nسحب ربح@اسم — إيقاف التحكم بنتائج رهاناته\nts@اسم@عدد — استبدال رصيد المستخدم بدل رصيده القديم\nتحويل للكل@عدد — تحويل جماعي للمستخدمين الموجودين في الغرف\nسجل التحويل — عرض سجل عمليات النقاط\nسدد@اسم — سداد سلفة مستخدم بالكامل من رصيده\nنسبة مزاد 4 — ضبط ربح/خسارة استرداد المزاد إلى 4% (لماستر)\nسجل تحويل@اسم — عرض التحويلات إلى مستخدم\n\nمثال التسوية:\nts@ahmd555@5000',
+            '📋 أوامر الإدارة — 8 | الغرف والقوائم\n━━━━━━━━━━━━\nغرفي / غرفيّ / myrooms / my rooms — عرض الغرف المتصلة\nدخول@اسم_الغرفة / join@اسم_الغرفة — دخول غرفة وحفظها\nدخول الكل / دخولكل / join all — دخول المحفوظ (الماستر الأساسي)\n.دخول غرفي / دخولغرفي — دخول المحفوظ (الماستر الأساسي)\nاضف لملف الغرف — بدء حفظ؛ أرسل أسماء الغرف برسائل لاحقة\nجلب غرف السيرفر / جلب الغرف من السيرفر / قائمة غرف السيرفر / get server rooms — طلب القائمة\nدخول الغرف / دخول غرف السيرفر / دخول كل غرف السيرفر / join server rooms — دخول غرف السيرفر\ninv / دعوات / invite — بدء تدفق دعوات أعضاء الغرفة الحالية\ni@اسم / دعوه اسم / دعوة اسم — دعوة فردية من الغرفة\nدعوة@الغرفة@المستخدم[@النص] — دعوة من الخاص (ماستر)\nتشغيل الدعوات / إيقاف الدعوات — الماستر الأساسي\ninvmsg@نص / invmsg نص / رسالةدعوة نص / invite message نص — قالب الدعوة\ns@اسم — البحث عن اسم في الغرف (الماستر الأساسي)\nis@اسم — عرض وجود المستخدم ورتبته المحلية\nl@a — قائمة الإداريين\nl@m — قائمة الأعضاء\nl@o — قائمة الأونرات\nl@b — قائمة المحظورين\nl@all / l@* / l@x — عرض قوائم الرتب بالتتابع\nl@a / l@m / l@o — الإداريون/الأعضاء/الأونرات؛ l@b — المحظورون (ماستر)\nis@اسم / is @اسم / is اسم — فحص التواجد والرتبة\n.r — سجل الأعضاء الداخلين سابقاً؛ ns للتالي',
+            '📋 أوامر الإدارة — 9 | إعدادات وقوائم إضافية\n━━━━━━━━━━━━\namf@اسم / -amf@اسم — إضافة/سحب استثناء الفلتر\nl@amf — عرض مستثني الفلتر\nl@mfb — عرض المحظورين بسبب الفلتر\nl@mbp — عرض الممنوعين من النشر\nmr@عدد — حد رسائل التكرار 2–50 (مدير الحماية)\nحماية@الغرفة / حماية الغرفة / protection / room protection — قائمة خيارات الحماية 1–9: السب، الفلود، الدخول/الخروج، الحد، الحسابات بلا صورة\nتشغيل الحماية / إيقاف الحماية — للماستر أو مدير/صانع الغرفة\nsf@on / sf@off — تشغيل/إيقاف نتائج الألعاب للغرفة\nl@mas — عرض الماسترات\nl@mvip — عرض ماسترات التوثيق\n📌 تستخدم ns للتنقل حتى آخر قائمة.',
+            '📋 أوامر الإدارة — 10 | الحظر والفلتر\n━━━━━━━━━━━━\nحظر بكل الغرف @اسم / bl@اسم — حظر شامل (ماستر)\nطرد ثم أرسل اسم الهدف؛ حظر ثم أرسل الاسم — صيغة تفاعلية للماستر\nk@/kick، b@/ban، u@/ub@/unban تقبل @ اختيارياً قبل الهدف\n.u — فك أحدث حظر مؤكد للبوت في الغرفة نفسها فقط (ماستر)\nmf@on/off، +mf@كلمة، -mf@كلمة، l@mf، clear@mf — فلتر الكلمات (ماستر)\namf@اسم / +amf@اسم — إضافة استثناء؛ -amf@اسم — سحب؛ l@amf — القائمة (ماستر)\n📌 .u ليس تراجعاً عاماً عن الطرد أو إجراءات غرف أخرى.',
+            '📋 أوامر الإدارة — 11 | الرتب والتوثيق\n━━━━━━━━━━━━\nm@اسم / member اسم — عضوية؛ a@اسم / admin اسم — مشرف؛ o@اسم / owner اسم — مالك\nm@الغرفة@المستخدم / a@الغرفة@المستخدم / o@الغرفة@المستخدم — تعديل رتبة من الخاص للماستر الأساسي\nإضافة صانع: +صانع@، اضف صانع@، أضف صانع@، صانع@؛ سحب: -صانع@، حذف صانع@، ازالة صانع@، إزالة صانع@\nvi@اسم / uns@اسم / سحب التوثيق@اسم / إزالة توثيق@اسم / ازالة توثيق@اسم — مدير التوثيق\nتوثيق الكل / وثق الكل / verifyall / verify_all / vi@all / vi@الكل\nvip@اسم / unvip@اسم / un vip@اسم (مدير التوثيق)؛ mvip@اسم / umvip@اسم (المالك الأساسي)\nl@a / l@m / l@o؛ l@all / l@* / l@x؛ l@b (ماستر)؛ l@mas (ماستر)؛ l@mvip (مدير التوثيق)؛ l@vipmas (الماستر الأساسي)\nis@؛ rank / my rank / رتبتك / رتبتي / bot rank / your rank / رتبة البوت\nالموثقين/الموثقون/الموثقين؟ وvips/حسابات vip/قائمة vip — قوائم العد.',
+            '📋 أوامر الإدارة — 12 | أدوات وتشغيل ومال\n━━━━━━━━━━━━\nتشغيل/إيقاف الحماية: enable/disable protection؛ sf@on/off لنتائج الألعاب لا فلتر الكلمات\nتشغيل/إيقاف الدعوات والألعاب؛ تشغيل/إيقاف لعبة المزاد؛ تشغيل لعبة الكريكيت / start cricket game؛ .cr 0 / stop cricket game\nفتح/غلق المليون والمليار؛ إضافة/استرجاع/استعادة العاب@اسم@عدد؛ زيادة/زود ألعاب@اسم@عدد\nds@on/off؛ توديع@on/off؛ وداع@on/off؛ farewell@on/off — رسائل المغادرة\nسجل/السجل/ارسل السجل/إرسال السجل/ارسال اللوق/send log/log؛ backup/full backup؛ restart/restart bot/restart platform\nmsb@اسم@عدد، -sb@اسم@عدد، ts@اسم@عدد — الماستر الأساسي في الخاص؛ تحويل للكل@عدد؛ transfer history/log\nسلفني/loan؛ سدد سلفتي/repay loan؛ سدد@اسم؛ نسبة مزاد/نسبه مزاد رقم؛ ربح@اسم/-ربح@اسم/سحب ربح@اسم\nالمزاد: افتح مزاد، مزايده للانضمام، ابدا المزاد، رقم العرض في دورك، تمرير، اقفل المزاد.', 
         ],
         2: [
-            '🎵 الموسيقى — 1\n━━━━━━━━━━━━\n.sa اسم الأغنية — تشغيل أغنية\nsher@اسم — مشاركة آخر أغنية مع مستخدم\nمشاركة صورتي@اسم — إرسال الصورة الشخصية كملف خاص\nمشاركة اسمي@اسم — إرسال بطاقة الاسم كملف خاص\n\nمثال: .sa يا ليل\nsher@ahmd555\n\n🔒 تشغيل الأغاني للحسابات الموثقة.',
-            '❤️ التفاعلات والصور والشبيه — 2\n━━━━━━━━━━━━\nصمم صورتي — ينشئ صورة حسابك داخل دائرة 3D متحركة ويحفظها\nانشر صورتي — ينشر آخر تصميم لصورتك في كل الغرف مع أزرار التفاعلات\nاسم احمد — ينشئ بطاقة اسم فاخرة ويحفظها\nانشر اسمي — ينشر آخر بطاقة اسم في كل الغرف مع أزرار التفاعلات\nتغيير صورتك — تغيير صورة البوت (ماستر)\n👍 lk@كود — إعجاب\n❤️ lv@كود — حب\n👎 dl@كود — عدم إعجاب\n💬 cm@كود نص — تعليق\n🚨 report@كود نص — إبلاغ\n\nصورتي — إرسال صورة حسابك الحقيقية مباشرة داخل الغرفة\n.صوره اسم_المستخدم أو موضوع — بحث آمن عن صورة من الإنترنت\n.صوره — صورة عشوائية: 30% قرود والباقي صورة بالغ/بالغة حسب الجنس المعروف\nشبيه@اسم / شبيهك@اسم — بحث آمن عن صورة شبيهة\n📌 SafeSearch صارم، وطلبات الصور المخلة محظورة.',
+            '🎵 الموسيقى — 1\n━━━━━━━━━━━━\n.sa اسم الأغنية — تشغيل مباشر من YouTube، ثم تنزيل من مصدر بديل عند تعذره\n.aax اسم الأغنية — تشغيل رابط صوت YouTube المباشر أولاً، ثم المصادر الاحتياطية\nsher@اسم — مشاركة آخر أغنية مع مستخدم\nمشاركة صورتي@اسم — إرسال الصورة الشخصية كملف خاص\nمشاركة اسمي@اسم — إرسال بطاقة الاسم كملف خاص\n\nمثال: .sa يا ليل\naax يا ليل\nsher@ahmd555\n\n🔒 تشغيل الأغاني للحسابات الموثقة.',
+            '❤️ التفاعلات والصور والشبيه — 2\n━━━━━━━━━━━━\nصمم صورتي — ينشئ صورة حسابك داخل دائرة 3D متحركة ويحفظها\nانشر صورتي — ينشر آخر تصميم لصورتك في كل الغرف مع أزرار التفاعلات\nاسم احمد — ينشئ بطاقة اسم فاخرة ويحفظها\nانشر اسمي — ينشر آخر بطاقة اسم في كل الغرف مع أزرار التفاعلات\nتغيير صورتك / غير صورتك / تغيير صورة البوت / غير صورة البوت — تغيير صورة البوت (ماستر)\n👍 إعجاب lk@كود / Like lk@code\n❤️ أحببت lv@كود / Love lv@code\n👎 عدم إعجاب dl@كود / Dislike dl@code\n💬 تعليق cm@كود نص / Comment cm@code msg\n🚨 بلاغ report@كود نص / Report report@code msg\nإعجاب أو Like بدون كود — التفاعل مع آخر منشور\n\nصورتي — إرسال صورة حسابك الحقيقية مباشرة داخل الغرفة\n.صوره اسم_المستخدم أو موضوع — بحث آمن عن صورة من الإنترنت\n.صوره — صورة عشوائية: 30% قرود والباقي صورة بالغ/بالغة حسب الجنس المعروف\nشبيه@اسم / شبيهك@اسم — بحث آمن عن صورة شبيهة\n📌 SafeSearch صارم، وطلبات الصور المخلة محظورة.',
         ],
         3: [
             '🎮 A3 — الألعاب — 1: ضد البوت\n━━━━━━━━━━━━\n1. حجر/ورق/مقص — rock/paper/scissors\n2. استثمار — investment\n3. حظ — luck/chance\n4. عملة@وجه/كتابة — coin@heads/tails\n5. عجلة — wheel/roulette\n6. صندوق@1..3 — box/chest\n7. كوب@1..3 — cup\n8. وحش — monster\n9. بركان — volcano\n10. طائر — bird\n11. نجم — star\n12. طاولة — table\n13. اونو — uno\n📌 اكتب ns للقائمة التالية',
             '🎮 A3 — الألعاب — 2: الرهان والحظ\n━━━━━━━━━━━━\n14. رهان@مبلغ — bet/wager\n15. مضاربة@مبلغ — duel\n16. حظي@مبلغ — my luck\n17. استثمار@مبلغ — investment\n18. حظ@مبلغ — luck@amount\n44. كمين — تحدي لاعبَين؛ من يتفادى الفخ يفوز بمليار نقطة.\nتوب المراهنين / توب رهان — ترتيب أعلى 10 حسب إجمالي الرهانات المسجلة.\n📌 الحد الأدنى لجميع الرهانات المدفوعة 100k نقطة؛ اكتب 100k أو أكثر. «حظ» بلا مبلغ يبقى مجانيًا.',
             '🎮 A3 — الألعاب — 3: البنك والجوائز\n━━━━━━━━━━━━\n19. بنك مليون — bank million\n20. مليار — billion\n21. زرع@رمز — farm/crop@item\n22. فيس@اسم — face@name\n📌 زرع أو farm يعرض المحاصيل؛ 30 محصولاً كحد أقصى في كل قائمة، ثم ns للتالي. الأسماء العربية والإنجليزية مقبولة.',
             '🎮 A3 — الألعاب — 4: ألعاب الغرف\n━━━━━━━━━━━━\n23. ثعبان — snake/snakes and ladders\n24. لودو — ludo\n25. سنارة — fishing/fishing rod/snare\n26. برق — lightning\n27. ياقوت — ruby\n28. صدام — crash\n29. كاشف — detector/guess who\n\n🔨 المزاد العالمي: الماستر في الخاص يرسل شغل لعبة مزاد / أوقف لعبة مزاد.\nافتح مزاد — يختار البوت سلعة نادرة ويرسل صورتها (≤50 KB).\nمزايده — تسجيل؛ عند 3 مشاركين يبدأه الفاتح، وعند 5 يبدأ تلقائياً.\nبعد البدء: المزايدة بالدور لمدة 60 ثانية، ولكل لاعب 10 ثوانٍ قبل التمرير التلقائي. عند دورك اكتب «زايد <المبلغ>»؛ أول مزايدة لا تقل عن السعر الابتدائي، وكل مزايدة لاحقة أعلى من السعر الحالي بـ10,000,000 نقطة على الأقل، أو اكتب «تمرير». يتجاهل البوت أوامر المزايدة خارج الدور بصمت.\nأثناء الجولة، مزايده تعني أن المزاد شغال؛ انتظر انتهاءه. فاتح الجولة أو الماستر يستطيع إقفاله بأمر «اقفل المزاد». بعد الإغلاق: «زايد/مزايده» يرد بأن المزاد مغلق وانتظر جولة أخرى.\nsv — عرض مقتنيات المزاد؛ red auction <الرمز> — الاسترداد بالحظ بنسبة الربح/الخسارة المضبوطة.',
-            '🎮 A3 — ألعاب إضافية\n━━━━━━━━━━━━\nسدد سلفتي — خصم السلفة كاملة من رصيدك إذا كان كافياً.\n30. زواج / marriage\n31. تحدي / challenge\n32. لغز / riddle\n33. مزاج / mood\n34. حصانه / horse\n35. تسليه / entertainment\n36. بورصة / stock — استثمار تلقائي بالذهب بعد التحذير؛ بورصتي لسجلك\n37. اسرق@اسم / steal\n38. شبيه@اسم / lookalike\n39. Shot / شوت — صيد عادي؛ التنين بعد الإعلان\nبيع@الماس الملكي@العدد — بيع الألماسات الملكية\nبيع@التنين الملكي@العدد — بيع التنانين الملكية\n40. صيد مزه / صيد مز — اختيار عضو عشوائي وصورة عامة\n41. طليقي — اختيار طليق عشوائي\n42. خلع — حكم مزاح ورد النفقات\n43. طلاق — حكم مزاح بالثلاث\n📌 ns للقائمة التالية.',
+            '🎮 A3 — ألعاب إضافية\n━━━━━━━━━━━━\nسدد سلفتي — خصم السلفة كاملة من رصيدك إذا كان كافياً.\n30. زواج / marriage\n31. تحدي / challenge\n32. لغز / riddle\n33. مزاج / mood\n34. حصانه / horse\n35. تسليه / entertainment\n36. بورصة / stock — استثمار تلقائي بالذهب بعد التحذير؛ بورصتي لسجلك\n37. اسرق@اسم / steal\n38. شبيه@اسم / lookalike\n39. Shot / شوت — صيد عادي؛ التنين بعد الإعلان\nبيع@الماس الملكي@العدد — بيع الألماسات الملكية\nبيع@التنين الملكي@العدد — بيع التنانين الملكية\n40. صيد مزه / صيد مز — اختيار عضو من الغرفة وعرض صورة حسابه الفعلية\n41. طليقي — اختيار طليق عشوائي\n42. خلع — حكم مزاح ورد النفقات\n43. طلاق — حكم مزاح بالثلاث\n🌋 هروب — شارك في جولة البركان (5 لاعبين؛ ناجٍ واحد وجائزة 10b). للماستر: فحص بركان لعرض بطاقة الفوز.\n📌 ns للقائمة التالية.',
             '🏏 A3 — الألعاب — 6: الكركيت\n━━━━━━━━━━━━\nللماستر في الخاص: تشغيل لعبة الكركيت / start cricket game لتفعيل الملفات؛ الإيقاف .cr 0 / stop cricket game.\nللموثقين داخل الغرفة: أرسل .cr 1 لفتح الإعداد، ثم أرسل رقمًا من 1 إلى 4 (مثل .cr 4) وبعدها يرسل كل لاعب Join. عند بدء المباراة يعلن البوت أسماء الفريقين والغرفتين في جميع غرفه، ثم تنضم الغرفة الثانية بـ Join.\nبعد اكتمال الفريقين: 1 هجوم أو 2 دفاع. كل لاعب 6 كرات؛ أرسل 0–6. bot أو cricket 1..4 مباراة فردية. الجائزة 200,000 نقطة، مع صور الكرات والبطّة والهتريك.',
         ],
         4: [
@@ -5845,7 +6163,7 @@ def _default_help_sections():
             '💸 النقاط — 2: التحويل والتسوية\n━━━━━━━━━━━━\nsb@اسم@عدد — تحويل عادي من رصيد المرسل\nmsb@اسم@عدد — تحويل الماستر من الخاص دون خصم\nts@اسم@عدد — استبدال رصيد المستخدم من ملف النقاط\n\nمثال اللاعب:\nsb@ahmd555@1000\nمثال الماستر في الخاص:\nmsb@ahmd555@1000\nts@ahmd555@5000\n\n📌 sb متاح للموثقين في الغرف والخاص ويخصم من رصيد المرسل.\n📌 msb وts للماستر الأساسي في خاص البوت فقط.\n\nللاطلاع على الرصيد استخدم: نقاطي',
         ],
         6: [
-            '🚪 الغرف — 1\n━━━━━━━━━━━━\nدخول@اسم_الغرفة — دخول غرفة\nدخول غرفي — دخول جميع الغرف المحفوظة بالتتابع\nمثال: دخول@مشاعر\nخروج — الخروج من الغرفة الحالية\nخروج اسم_الغرفة — الخروج من غرفة محددة\nغرفي — عرض الغرف التي يتواجد بها البوت\nmyrooms — نفس الأمر\n\ninv — دعوة أعضاء الغرفة الحالية\ninv اسم_الغرفة — دعوة أعضاء غرفة محددة\nدعوات — نفس أمر inv\ninvite — نفس أمر inv\ninvmsg نص — تغيير رسالة الدعوة\ni@اسم — دعوة مستخدم واحد',
+            '🚪 الغرف — 1\n━━━━━━━━━━━━\nدخول@اسم_الغرفة — دخول غرفة\nدخول غرفي — دخول جميع الغرف المحفوظة بالتتابع\nمثال: دخول@مشاعر\nخروج — الخروج من الغرفة الحالية\nخروج اسم_الغرفة — الخروج من غرفة محددة\nغرفي — عرض الغرف التي يتواجد بها البوت\nmyrooms — نفس الأمر\n\ninv — دعوة أعضاء الغرفة الحالية\ninv اسم_الغرفة — دعوة أعضاء غرفة محددة\nدعوات — نفس أمر inv\ninvite — نفس أمر inv\ninvmsg نص — تغيير رسالة الدعوة\ni@اسم_المستخدم — دعوة المستخدم من الغرفة\nدعوة@اسم_الغرفة@اسم_المستخدم@نص_الدعوة — دعوة دخول أصلية من الخاص',
             '🏠 الغرف والترحيب — 2\n━━━━━━━━━━━━\nsay نص — إرسال نص داخل الغرفة\nقل نص — إرسال نص داخل الغرفة\n\n+sr@اسم_المستخدم@النص — إضافة رد/ترحيب مخصص (ماستر)\nl@sr — عرض الردود المخصصة\nsr@on — تشغيل الردود المخصصة\nsr@off — إيقاف الردود المخصصة\nswc+@اسم_الحساب@النص — إضافة ترحيب مخصص (ماستر)\nswc@on — تشغيل الترحيبات\nswc@off — إيقاف الترحيبات\n\n🛡️ حماية — قائمة الحماية\ninv — يجلب أعضاء إعدادات الغرفة حتى غير المتصلين\nدخول@الغرفة — اختيار لغة البوت ثم الدخول.',
         ],
     }
@@ -7545,11 +7863,11 @@ def _download_profile_photo(photo_url):
         if cached:
             _PROFILE_PHOTO_CACHE.pop(url, None)
     try:
-        response = requests.get(
+        response = _http_session().get(
             url,
             headers={"User-Agent": "Mozilla/5.0 (compatible; TalkinBot/23)",
                      "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8"},
-            timeout=(8, 15), allow_redirects=True, stream=True,
+            timeout=(3, 7), allow_redirects=True, stream=True,
         )
         if int(getattr(response, "status_code", 0) or 0) != 200:
             return None
@@ -8202,11 +8520,12 @@ def render_rare_diamond_winner_card(winner_name, winner_photo_url="", source_pat
         str(title or "💎 الفائز بالألماسة النادرة"), max(27, int(h * .038)),
         (115, 225, 255, 255), max(80, text_right - text_left), force_ltr=True,
     )
+    display_name = _display_name_for_image(str(winner_name or "").strip().lstrip("@"))
     _draw_name_centered(
         draw, (center_x, panel_box[1] + (panel_box[3] - panel_box[1]) * .70),
-        str(winner_name or "").lstrip("@"), max(34, int(h * .045)),
+        display_name, max(34, int(h * .045)),
         (255, 255, 255, 255), max(80, text_right - text_left),
-        apply_correction=True,
+        apply_correction=False,
         force_ltr=False,
     )
     image = Image.alpha_composite(image, overlay).convert("RGB")
@@ -8414,18 +8733,23 @@ def render_game_winner_card(game_key, winner_name, winner_photo_url="", language
                 break
     return out
 
-def render_publish_card(source_url, publisher_name, publisher_photo_url=""):
+def render_publish_card(source_url, publisher_name, publisher_photo_url="", source_image_bytes=None):
     """Render the post image with the publisher avatar above a compact name plate."""
     if not PIL_AVAILABLE:
         raise RuntimeError("Pillow غير مثبت")
     if not source_url:
         raise ValueError("رابط صورة النشر فارغ")
     from io import BytesIO
-    r = requests.get(source_url, headers={"User-Agent":"Mozilla/5.0", "Accept":"image/*,*/*;q=0.8"}, timeout=(6,20))
-    r.raise_for_status()
-    if len(r.content) > 10 * 1024 * 1024:
+    if source_image_bytes is None:
+        with _http_session().get(
+            source_url, headers={"User-Agent":"Mozilla/5.0", "Accept":"image/*,*/*;q=0.8"},
+            timeout=(3, 8),
+        ) as response:
+            response.raise_for_status()
+            source_image_bytes = response.content
+    if len(source_image_bytes) > 10 * 1024 * 1024:
         raise ValueError("صورة النشر كبيرة جداً")
-    image = Image.open(BytesIO(r.content)).convert("RGB")
+    image = Image.open(BytesIO(source_image_bytes)).convert("RGB")
     w, h = image.size
     # Preserve the submitted image at the top. Beneath it, center the small
     # circular publisher avatar above a compact rounded username rectangle.
@@ -8482,9 +8806,10 @@ def render_publish_card(source_url, publisher_name, publisher_photo_url=""):
             except Exception: pass
     except Exception: pass
     out = out_dir / f"publish_{uuid.uuid4().hex}.jpg"
-    for quality in (92,88,84,80,76):
-        image.save(out, "JPEG", quality=quality, optimize=True, progressive=False)
-        if out.stat().st_size <= 350 * 1024: break
+    for quality in (86, 80):
+        image.save(out, "JPEG", quality=quality, optimize=False, progressive=False)
+        if out.stat().st_size <= 350 * 1024:
+            break
     return out
 
 
@@ -9863,47 +10188,37 @@ def _search_commons_image_files(query, limit=10):
 
 
 def _search_lookalike_images(query, exclude_urls=None, limit=12):
-    """Return image URLs from Wikipedia, Commons, then Bing as a final fallback."""
+    """Return image URLs only from Bing Images with strict SafeSearch.
+
+    Wikipedia/Wikimedia Commons are intentionally not used here: their file
+    collections can contain medical/anatomical or otherwise unsuitable images
+    even when the search phrase is innocent. Bing strict SafeSearch is the only
+    enabled provider for these room-facing portrait/lookalike features.
+    """
     q = str(query or "").strip()
     if not q or _is_explicit_picture_query(q):
         return []
     excluded = {str(x).strip() for x in (exclude_urls or []) if str(x).strip()}
     wanted = max(1, min(30, int(limit)))
-    collected = []
-
-    # Wikipedia page thumbnails are stable direct image URLs and avoid scraping
-    # a search-results HTML page whose markup changes frequently.
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Android 10; Mobile) AppleWebKit/537.36 "
+                      "Chrome/120.0 Mobile Safari/537.36",
+        "Accept-Language": "ar,en;q=0.8",
+    }
+    # Keep the query non-explicit and request ordinary, fully clothed portraits.
+    safe_query = q
+    if not re.search(r"\b(safe\s+for\s+work|fully\s+clothed)\b", safe_query, flags=re.I):
+        safe_query += " fully clothed safe for work"
     try:
-        collected.extend(_search_wikipedia_portrait_images(q, limit=wanted))
+        response = _http_session().get(
+            "https://www.bing.com/images/search",
+            params={"q": safe_query, "form": "HDRSC2", "first": "1", "adlt": "strict"},
+            headers=headers, timeout=(4, 8),
+        )
+        response.raise_for_status()
+        collected = _extract_image_urls_from_bing(response.text)
     except Exception:
-        pass
-
-    # Commons supplies genuine image-file URLs when the encyclopedia has no
-    # article thumbnail (common for regional celebrities and public figures).
-    if len(set(collected)) < wanted:
-        try:
-            collected.extend(_search_commons_image_files(q, limit=wanted))
-        except Exception:
-            pass
-
-    # Bing remains the final fallback for broader image searches.
-    if len(set(collected)) < wanted:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (Android 10; Mobile) AppleWebKit/537.36 "
-                          "Chrome/120.0 Mobile Safari/537.36",
-            "Accept-Language": "ar,en;q=0.8",
-        }
-        safe_query = q if re.search(r"\bsafe for work\b", q, flags=re.I) else q + " safe for work"
-        try:
-            response = requests.get(
-                "https://www.bing.com/images/search",
-                params={"q": safe_query, "form": "HDRSC2", "first": "1", "adlt": "strict"},
-                headers=headers, timeout=(4, 8),
-            )
-            response.raise_for_status()
-            collected.extend(_extract_image_urls_from_bing(response.text))
-        except Exception:
-            pass
+        collected = []
 
     result = []
     seen = set(excluded)
@@ -9917,7 +10232,7 @@ def _search_lookalike_images(query, exclude_urls=None, limit=12):
     return result
 
 def _search_lookalike_image(query, exclude_urls=None):
-    """Return a fresh random image URL from Bing or Wikimedia Commons."""
+    """Return a fresh random image URL from strict-SafeSearch Bing results."""
     urls = _search_lookalike_images(query, exclude_urls=exclude_urls)
     return secrets.choice(urls) if urls else None
 
@@ -9971,10 +10286,10 @@ def _download_lookalike_image(image_url, target_name):
         return None
     LOOKALIKE_DIR.mkdir(parents=True, exist_ok=True)
     try:
-        response = requests.get(
+        response = _http_session().get(
             image_url,
             headers={"User-Agent": "Mozilla/5.0", "Accept": "image/avif,image/webp,image/*,*/*;q=0.8"},
-            timeout=(5, 15), stream=True,
+            timeout=(3, 8), stream=True,
         )
         response.raise_for_status()
         chunks, total = [], 0
@@ -10012,7 +10327,7 @@ def _download_lookalike_image(image_url, target_name):
                     scale = 1100 / float(max(img.size))
                     img = img.resize((max(1, int(img.width*scale)), max(1, int(img.height*scale))), Image.LANCZOS)
                 out = out.with_suffix(".jpg")
-                img.save(out, "JPEG", quality=86, optimize=True, progressive=False)
+                img.save(out, "JPEG", quality=84, optimize=False, progressive=False)
                 if out.is_file() and out.stat().st_size > 128:
                     return out
             except Exception:
@@ -10263,6 +10578,8 @@ _CLEANUP_DIR_NAMES = {
 
 def _safe_remove_file(path):
     try:
+        if _is_youtube_cookie_protected(path):
+            return 0
         p = Path(path)
         if p.is_file() or p.is_symlink():
             p.unlink(missing_ok=True)
@@ -10274,6 +10591,8 @@ def _safe_remove_file(path):
 
 def _safe_remove_tree(path):
     try:
+        if _is_youtube_cookie_protected(path):
+            return 0
         p = Path(path)
         if p.is_dir():
             shutil.rmtree(p, ignore_errors=True)
@@ -10297,6 +10616,8 @@ def _cleanup_runtime_files(bot=None):
             music_dir = BASE_DIR / "generated_music"
             if music_dir.exists():
                 for item in list(music_dir.iterdir()):
+                    if _is_youtube_cookie_protected(item):
+                        continue
                     # The prepared MP3 cache must survive routine cleanup so
                     # repeated songs remain fast across bot restarts.
                     if item.name == ".music_cache":
@@ -10334,6 +10655,8 @@ def _cleanup_runtime_files(bot=None):
                     continue
                 try:
                     for item in list(generated_dir.rglob("*")):
+                        if _is_youtube_cookie_protected(item):
+                            continue
                         # Only delete files/directories that are actually
                         # inside the disposable generated root.
                         try:
@@ -10362,6 +10685,8 @@ def _cleanup_runtime_files(bot=None):
             for root in roots:
                 try:
                     for item in root.rglob("*"):
+                        if _is_youtube_cookie_protected(item):
+                            continue
                         # Never descend/delete the persistent data directory.
                         try:
                             item.relative_to(DATA_DIR)
@@ -10385,19 +10710,17 @@ def _cleanup_runtime_files(bot=None):
                 except Exception:
                     pass
 
-        # Remove the temporary YouTube cookies file when it is old.
-        if YOUTUBE_COOKIE_FILE and CLEANUP_TMP_ENABLED:
-            try:
-                cookie_path = Path(YOUTUBE_COOKIE_FILE)
-                if cookie_path.exists() and now - cookie_path.stat().st_mtime >= CLEANUP_MAX_AGE_SECONDS:
-                    removed_files += _safe_remove_file(cookie_path)
-            except Exception:
-                pass
+        # The YouTube cookies file is still in use while the bot runs. It is
+        # intentionally never removed by the age-based cleanup: deleting it
+        # after an hour made every later YouTube request fail as "sign in".
 
         # Do not allow the persistent runtime log to grow indefinitely.
         if CLEANUP_LOG_ENABLED:
             try:
-                log_path = Path(TELEGRAM_LOG_FILE)
+                log_path = Path(
+                    getattr(bot, "_runtime_log_path", TELEGRAM_LOG_FILE)
+                    if bot is not None else TELEGRAM_LOG_FILE
+                )
                 if log_path.exists() and log_path.is_file():
                     # In quiet mode the file is unnecessary; remove it entirely.
                     if QUIET_MODE:
@@ -10532,7 +10855,11 @@ def start_asset_server():
     try:
         GENERATED_GIFTS_DIR.mkdir(parents=True,exist_ok=True); (BASE_DIR/"generated_gifts").mkdir(parents=True,exist_ok=True); (BASE_DIR/"generated_music").mkdir(parents=True,exist_ok=True); (BASE_DIR/"generated_publish").mkdir(parents=True,exist_ok=True); (BASE_DIR/"generated_welcomes").mkdir(parents=True,exist_ok=True); (DATA_DIR/"cricket_media").mkdir(parents=True,exist_ok=True); LOOKALIKE_DIR.mkdir(parents=True,exist_ok=True)
         # Altare and similar hosts must be able to reach the listener externally.
-        server=ThreadingHTTPServer(("0.0.0.0",ASSET_HTTP_PORT),_MediaHandler)
+        class _FastMediaHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+            request_queue_size = 64
+        server=_FastMediaHTTPServer(("0.0.0.0",ASSET_HTTP_PORT),_MediaHandler)
         threading.Thread(target=server.serve_forever,name="media-http",daemon=True).start()
         if DEBUG and not QUIET_MODE:
             print(f"[MEDIA] HTTP server listening on :{ASSET_HTTP_PORT}",flush=True)
@@ -10548,7 +10875,32 @@ class TalkinBot:
         # Room creators/masters must explicitly enable them again.
         _reset_protection_switches_on_startup()
         self.ws = None
+        # Background music, image and room workers share one WebSocket.  Keep
+        # a small global gap between packets so multi-room fan-out cannot burst
+        # the gateway into timeout_error.
+        self._outbound_rate_lock = threading.Lock()
+        self._outbound_last_sent = 0.0
+        try:
+            self._outbound_min_gap = max(
+                0.02, float(os.getenv("WS_OUTBOUND_MIN_GAP_SECONDS", "0.12") or 0.12)
+            )
+        except (TypeError, ValueError):
+            self._outbound_min_gap = 0.12
         self.stop_event = threading.Event()
+        # Bounded worker pools keep expensive media tasks away from the event
+        # dispatcher without creating an unlimited number of short-lived threads.
+        self._music_executor = ThreadPoolExecutor(
+            max_workers=max(1, min(3, int(os.getenv("MUSIC_WORKERS", "2") or 2))),
+            thread_name_prefix="music-job",
+        )
+        self._image_executor = ThreadPoolExecutor(
+            max_workers=max(1, min(4, int(os.getenv("IMAGE_WORKERS", "3") or 3))),
+            thread_name_prefix="image-job",
+        )
+        self._publish_executor = ThreadPoolExecutor(
+            max_workers=max(1, min(3, int(os.getenv("PUBLISH_WORKERS", "2") or 2))),
+            thread_name_prefix="publish-job",
+        )
         # Realtime transport must never execute heavy command/event logic on
         # the WebSocket reader thread. A small pool drains the priority queue;
         # per-room/per-private lanes below preserve ordering for the same chat
@@ -10558,7 +10910,7 @@ class TalkinBot:
         self._event_queue_lock = threading.Lock()
         self._event_lane_locks = {}
         self._event_lane_guard = threading.Lock()
-        worker_count = max(2, min(4, int(os.getenv("EVENT_WORKERS", "3") or 3)))
+        worker_count = max(2, min(6, int(os.getenv("EVENT_WORKERS", "5") or 5)))
         self._event_workers = []
         for worker_index in range(worker_count):
             worker = threading.Thread(
@@ -10728,7 +11080,10 @@ class TalkinBot:
         self.invite_sent = set()
         self.invite_thread = None
         self.invite_lock = threading.Lock()
+        self._invite_room_completed_at = {}
         self.invite_message_template = "يوجد معجب مخفي في {room}"
+        self._system_invite_reply_guard = {}
+        self._system_invite_completed_at = {}
         stored_languages = _load_local_json(DATA_DIR / "room_languages.json", {})
         self.room_languages = {
             _norm_room(room): ("en" if str(language).strip().lower() in {"en", "english", "2"} else "ar")
@@ -10836,9 +11191,22 @@ class TalkinBot:
         self._dragon_hunters_lock = threading.RLock()
         self._royal_hunt = RoyalHuntStore(ROYAL_HUNT_FILE)
         self._royal_hunt_lock = threading.RLock()
+        self._royal_result_broadcast_lock = threading.Lock()
         self._royal_hunt_event = None
         self._royal_hunt_round_seq = 0
         self._royal_hunt_next_kind = "royal_diamond"
+        self._royal_hunt_paused_kinds = set()
+        # In open mode, each participant can claim the round's target once;
+        # closing the mode restores the ordinary one-winner-per-round rule.
+        self._royal_hunt_open_kinds = set()
+        self._royal_hunt_command_cooldowns = {}
+        # Multiple open-mode winners must not create an unbounded burst of
+        # profile, image, database, and room-send worker threads.
+        self._royal_hunt_award_pool = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="royal-hunt-award"
+        )
+        self._royal_hunt_next_due = time.time() + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
         saved_dragon_hunters = _load_local_json(DRAGON_HUNTERS_FILE, {})
         saved_hunters = saved_dragon_hunters.get("hunters", {}) if isinstance(saved_dragon_hunters, dict) else {}
         self.dragon_hunters = {
@@ -10903,6 +11271,8 @@ class TalkinBot:
         self._mining_last_dig = {}
         threading.Thread(target=self._rare_diamond_event_worker, name="rare-diamond-worker", daemon=True).start()
         threading.Thread(target=self._royal_hunt_event_worker, name="royal-hunt-worker", daemon=True).start()
+        if os.getenv("BOT_AUTO_ROTATE_AVATAR", "1").strip().casefold() not in {"0", "false", "no", "off"}:
+            threading.Thread(target=self._bot_avatar_rotation_worker, name="bot-avatar-rotation", daemon=True).start()
         self.invite_message_template = _message_template("invite", "default", "يوجد معجب مخفي في {room}")
 
     def _load_social_features(self):
@@ -11148,9 +11518,44 @@ class TalkinBot:
             thread.join(timeout=1.0)
         self._cpu_guard_thread = None
 
+    def _write_runtime_log_record(self, record):
+        """Write diagnostics to the configured log, falling back once to writable /tmp."""
+        configured = Path(getattr(self, "_runtime_log_path", TELEGRAM_LOG_FILE)).expanduser()
+        fallback = Path(os.getenv("RUNTIME_LOG_FALLBACK", "/tmp/bot_runtime.log")).expanduser()
+        candidates = [configured]
+        if fallback != configured:
+            candidates.append(fallback)
+        lock = getattr(self, "_runtime_log_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._runtime_log_lock = lock
+        last_error = None
+        for candidate in candidates:
+            try:
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                with lock:
+                    with candidate.open("a", encoding="utf-8") as handle:
+                        handle.write(str(record)[:12000] + "\n")
+                        handle.flush()
+                self._runtime_log_path = candidate
+                return True
+            except Exception as exc:
+                last_error = exc
+        if not getattr(self, "_runtime_log_failure_reported", False):
+            self._runtime_log_failure_reported = True
+            print(
+                f"[RUNTIME_LOG] تعذر الكتابة إلى المسار الأساسي والاحتياطي: {type(last_error).__name__}: {last_error}",
+                flush=True,
+            )
+        return False
+
     def log(self, *args):
-        """Optional diagnostics. Quiet mode avoids stdout and persistent log growth."""
-        if QUIET_MODE and not DEBUG:
+        """Optional diagnostics; music/media failures are always persisted, even in quiet mode."""
+        force_media_diagnostic = any(
+            isinstance(value, str) and value.startswith(("[MUSIC]", "[MEDIA]"))
+            for value in args
+        )
+        if QUIET_MODE and not DEBUG and not force_media_diagnostic:
             return
         try:
             # A room-message body is user content, not a diagnostic.  The
@@ -11176,29 +11581,74 @@ class TalkinBot:
                 self._cpu_last_log_at = now
             stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
             record = f"[{stamp}] {line}"
-            try:
-                TELEGRAM_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-                lock = getattr(self, "_runtime_log_lock", None)
-                if lock is None:
-                    lock = threading.Lock()
-                    self._runtime_log_lock = lock
-                with lock:
-                    with TELEGRAM_LOG_FILE.open("a", encoding="utf-8") as handle:
-                        handle.write(record[:12000] + "\n")
-                        handle.flush()
-            except Exception:
-                pass
+            self._write_runtime_log_record(record)
             # Riven displays stdout as the runtime log. When QUIET_MODE=0,
             # diagnostics must be visible even if DEBUG remains 0; DEBUG is
             # reserved for the extra raw/protocol traces.
-            if DEBUG or not QUIET_MODE:
+            if DEBUG or not QUIET_MODE or force_media_diagnostic:
                 print(*args, flush=True)
         except Exception:
-            if DEBUG or not QUIET_MODE:
+            if DEBUG or not QUIET_MODE or force_media_diagnostic:
                 try:
                     print(*args, flush=True)
                 except Exception:
                     pass
+
+    def _log_music_exception(self, stage, exc, **context):
+        """Persist a music failure and its traceback without logging media secrets."""
+        try:
+            def redact(value):
+                text_value = str(value)
+                text_value = re.sub(
+                    r"(?i)([?&](?:sig|signature|token|access_token|api_key|key|lsig|expire)=)[^&\s]+",
+                    r"\1[REDACTED]", text_value,
+                )
+                text_value = re.sub(
+                    r"(?i)(cookie|authorization|api[_-]?key|access[_-]?token)(\s*[:=]\s*)[^\s,;]+",
+                    r"\1\2[REDACTED]", text_value,
+                )
+                return text_value
+
+            safe_context = {}
+            for key, value in context.items():
+                if value is None or value == "":
+                    continue
+                text_value = redact(value)
+                if key in {"query", "url", "media_url"} and re.match(r"^https?://", text_value, re.I):
+                    parsed = urlparse(text_value)
+                    text_value = parsed._replace(query="", fragment="").geturl()
+                safe_context[key] = text_value[:180]
+            trace = traceback.format_exc()
+            if not trace or trace.strip() == "NoneType: None":
+                trace = ""
+            # Keep the complete exception type/message and the most useful stack tail
+            # on one line so hosting-console logs remain searchable.
+            trace_lines = [redact(line.strip()) for line in trace.splitlines() if line.strip()]
+            trace_compact = " <- ".join(trace_lines[-12:])[:6000]
+            self.log(
+                "[MUSIC][ERROR]", str(stage)[:100],
+                "exception=", f"{type(exc).__name__}: {redact(str(exc))[:1200]}",
+                "context=", json.dumps(safe_context, ensure_ascii=False, separators=(",", ":")),
+                "traceback=", trace_compact or "unavailable",
+            )
+        except Exception as log_exc:
+            try:
+                self.log("[MUSIC][ERROR] diagnostic logger failed:", repr(log_exc), "original=", repr(exc))
+            except Exception:
+                print("[MUSIC][ERROR] diagnostic logger failed", flush=True)
+
+    def _trace_room_connection(self, event, **details):
+        """Persist room/transport metadata while excluding message bodies and secrets."""
+        if not ROOM_CONNECTION_TRACE:
+            return
+        try:
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            payload = json.dumps(details, ensure_ascii=False, default=str, separators=(",", ":"))
+            line = f"[{stamp}] [ROOM_TRACE] {event} {payload}"
+            print(line, flush=True)
+            self._write_runtime_log_record(line)
+        except Exception as exc:
+            print(f"[ROOM_TRACE] formatting_failed {type(exc).__name__}", flush=True)
 
     def _load_telegram_chat_id(self):
         configured = str(os.getenv("TELEGRAM_CHAT_ID", "") or "").strip()
@@ -11285,7 +11735,7 @@ class TalkinBot:
                 self.send_private_text(requester, "📨 لم يتم العثور على Chat ID بعد. أرسل أي رسالة إلى بوت Telegram أولاً، ثم أرسل أمر: سجل")
             return False
         try:
-            path = Path(TELEGRAM_LOG_FILE)
+            path = Path(getattr(self, "_runtime_log_path", TELEGRAM_LOG_FILE))
             path.parent.mkdir(parents=True, exist_ok=True)
             if not path.exists():
                 path.write_text("لا يوجد سجل بعد.\n", encoding="utf-8")
@@ -11670,7 +12120,7 @@ class TalkinBot:
         # Talkin sometimes returns a generic transient rejection during a
         # short authentication outage. Retry with bounded exponential backoff;
         # never treat a rejected response as a successful login.
-        for attempt in range(5):
+        for attempt in range(8):
             self.log("[AUTH] POST", url, "attempt=", attempt + 1)
             r = self.http.post(
                 url,
@@ -11683,8 +12133,8 @@ class TalkinBot:
             message = str(self.auth.get("message") or "").strip()
             if (self.auth.get("result", "").lower() not in ("ok", "success", "true", "1")
                     and message.casefold() in transient_auth_messages
-                    and attempt < 4):
-                delay = min(2 ** attempt, 12)
+                    and attempt < 7):
+                delay = min(2 ** attempt, 12) + random.uniform(0.0, 0.35)
                 self.log("[AUTH] temporary generic rejection; retrying in", delay, "seconds")
                 time.sleep(delay)
                 continue
@@ -11828,7 +12278,45 @@ class TalkinBot:
         try:
             fields = decode_message(payload)
             action = str((fields.get(1) or [b""])[0], "utf-8", "ignore")
-            if action in {STREAM_INVITE_ACTION, STREAM_ACCEPT_ACTION, STREAM_AUDIO_ACTION, "sent_invitation", "check_streaming"}:
+            if action == "room_leave" and PREVENT_ROOM_LEAVE:
+                room_values = fields.get(6) or [b""]
+                room_value = room_values[0]
+                room_name = room_value.decode("utf-8", "replace") if isinstance(room_value, bytes) else str(room_value)
+                self._trace_room_connection(
+                    "ROOM_LEAVE_SUPPRESSED",
+                    room=room_name,
+                    callers=[f"{frame.function}:{frame.lineno}" for frame in inspect.stack()[1:6]],
+                )
+                return False
+            if action in {"room_join", "room_leave", "room_message", "room_admin"}:
+                def field_text(number):
+                    values = fields.get(number) or []
+                    if not values:
+                        return ""
+                    value = values[0]
+                    return value.decode("utf-8", "replace")[:180] if isinstance(value, bytes) else str(value)[:180]
+                trace_data = {
+                    "action": action,
+                    "room": field_text(6),
+                    "target": field_text(4),
+                    "type": field_text(2),
+                    "payload_bytes": len(payload),
+                }
+                if action == "room_leave":
+                    trace_data["callers"] = [
+                        f"{frame.function}:{frame.lineno}"
+                        for frame in inspect.stack()[1:6]
+                    ]
+                if action == "room_message":
+                    raw_body = (fields.get(5) or [b""])[0]
+                    body = raw_body.decode("utf-8", "replace") if isinstance(raw_body, bytes) else str(raw_body)
+                    body = body.strip()
+                    if LOG_ROOM_MESSAGES:
+                        trace_data["body"] = body
+                    if re.fullmatch(r"/inv@[^\s@]+", body, re.I):
+                        trace_data["system_command"] = body
+                self._trace_room_connection("OUTBOUND_ROOM_PACKET", **trace_data)
+            if action in {STREAM_ROOM_ACTION, STREAM_INVITE_ACTION, STREAM_ACCEPT_ACTION, STREAM_AUDIO_ACTION, "sent_invitation", "check_streaming"}:
                 safe = {key: (str(values[0], "utf-8", "ignore")[:120] if isinstance(values[0], bytes) else str(values[0])[:120])
                         for key, values in fields.items() if key in {1, 2, 4, 6, 8, 9, 10, 11, 13, 18}}
                 if 5 in fields:
@@ -11836,19 +12324,50 @@ class TalkinBot:
                 self.log("[STREAM_OUT]", safe)
         except Exception as exc:
             self.log("[STREAM_OUT] decode failed:", repr(exc))
-        self.ws.send_binary(payload)
+        # Serialize and pace at the bot layer as well as inside RawWebSocket.
+        # This protects the connection when many worker threads publish at once.
+        with self._outbound_rate_lock:
+            wait_for = self._outbound_min_gap - (
+                time.monotonic() - self._outbound_last_sent
+            )
+            if wait_for > 0 and self.stop_event.wait(wait_for):
+                return False
+            if not self.ws:
+                raise RuntimeError("WebSocket is not connected")
+            self._outbound_last_sent = time.monotonic()
+        try:
+            self.ws.send_binary(payload)
+        except Exception as exc:
+            if LOG_ROOM_MESSAGES:
+                try:
+                    fields = decode_message(payload)
+                    action = str((fields.get(1) or [b""])[0], "utf-8", "ignore")
+                    if action == "room_message":
+                        def _failure_field(number):
+                            value = (fields.get(number) or [b""])[0]
+                            return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+                        self._trace_room_connection(
+                            "OUTBOUND_ROOM_MESSAGE_SEND_FAILED",
+                            room=_failure_field(6),
+                            body=_failure_field(5),
+                            error=f"{type(exc).__name__}: {exc!r}",
+                        )
+                except Exception:
+                    pass
+            raise
         return True
 
     def _start_heartbeat(self):
-        """Keep the realtime socket alive while the room is idle.
+        """Send periodic RFC6455 control pings and log send failures.
 
-        The server accepts RFC6455 control pings. The old loop only answered
-        incoming pings, so an idle connection could be closed with code 1000.
+        This is a transport-level keepalive attempt; it does not prove that the
+        service treats control pings as application activity or prevent a
+        server-initiated timeout.
         """
         self._stop_heartbeat()
         stop = threading.Event()
         self._heartbeat_stop = stop
-        interval = max(10.0, float(os.getenv("WS_HEARTBEAT_SECONDS", "25")))
+        interval = max(10.0, float(os.getenv("WS_HEARTBEAT_SECONDS", "10")))
 
         def run():
             while not stop.wait(interval):
@@ -12302,6 +12821,9 @@ class TalkinBot:
         room = str(room or "").strip()
         if not room:
             return False
+        if PREVENT_ROOM_LEAVE:
+            self._trace_room_connection("ROOM_LEAVE_SUPPRESSED", room=room, source="leave_room")
+            return False
         backup_ok = _flush_github_backup()
         self.log("[BACKUP_BEFORE_LEAVE]", room, "complete" if backup_ok else "not-confirmed")
         if not hasattr(self, "_intentional_leaves"):
@@ -12347,6 +12869,14 @@ class TalkinBot:
         in known_rooms/tracked_rooms.json so bootstrap_after_connect() restores
         them after the process is restarted.
         """
+        if PREVENT_ROOM_LEAVE:
+            rooms = [str(r).strip() for r in self.known_rooms if str(r).strip()]
+            self._trace_room_connection(
+                "ROOM_LEAVE_ALL_SUPPRESSED",
+                rooms=rooms,
+                source="leave_all_rooms",
+            )
+            return []
         rooms = [str(r).strip() for r in self.known_rooms if str(r).strip()]
         if not hasattr(self, "_intentional_leaves"):
             self._intentional_leaves = set()
@@ -12370,7 +12900,7 @@ class TalkinBot:
                     self._last_join_sent.pop(room, None)
                 self.log("[ROOM] left temporarily; preserved for restart:", room)
                 if room != rooms[-1]:
-                    time.sleep(max(0.25, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "1.5") or 1.5)))
+                    time.sleep(max(0.12, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.20") or 0.20)))
             except Exception as e:
                 self.log("[ROOM] leave failed", room, repr(e))
         # Deliberately do not call _save_persistent_rooms with a reduced set.
@@ -12789,7 +13319,7 @@ class TalkinBot:
         """Send an admin notice in the background and report per-room outcomes."""
         rooms = self._active_rooms()
         sent = 0
-        delay=max(0.25, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "1.5") or 1.5))
+        delay=max(0.15, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.20") or 0.20))
         with self._room_bulk_lock:
             for index, target_room in enumerate(rooms):
                 try:
@@ -12828,9 +13358,9 @@ class TalkinBot:
                 except Exception as exc:
                     self.log("[GAME-BROADCAST] failed", target_room, repr(exc))
                 if index + 1 < len(rooms):
-                    # Text-only game announcements are much smaller than media
-                    # bursts; keep a tiny pacing gap without multi-second waits.
-                    time.sleep(0.05)
+                    # Prevent a high-frequency fanout from overwhelming the
+                    # shared WebSocket; keep the per-room rate conservative.
+                    time.sleep(max(0.16, float(os.getenv("GAME_BROADCAST_GAP_SECONDS", "0.18") or 0.18)))
         return sent
 
     def broadcast_game_rooms_async(self, text: str, first_room: str = ""):
@@ -13835,11 +14365,10 @@ class TalkinBot:
             if re.fullmatch(r"sher@(.+)", command, re.I):
                 self.share_last_music(original_sender, command.split("@",1)[1], target_room)
                 return True
-            youtube_test = re.fullmatch(r"(?:تشغيل\s+يوتيوب\s+)?\.aa\s*(.+)", command.strip(), re.I)
-            if youtube_test:
-                return bool(self.handle_youtube_test_command(target_room, youtube_test.group(1), original_sender))
-            if low.startswith(".sa "):
-                return bool(self.handle_music_command(target_room, command, original_sender, broadcast_all=True, with_reactions=True))
+            music_alias = re.fullmatch(r"(?:تشغيل\s+يوتيوب\s+)?(?:\.sa|\.aa|\.aax)\s+(.+)", command.strip(), re.I | re.S)
+            if music_alias:
+                normalized_music_command = ".aax " + music_alias.group(1).strip()
+                return bool(self.handle_music_command(target_room, normalized_music_command, original_sender, broadcast_all=True, with_reactions=True))
             if low in ("نقاطي", "points"):
                 self.send_room_text(target_room, _points_summary_text(original_sender))
                 return True
@@ -13982,7 +14511,7 @@ class TalkinBot:
             )
         raise ValueError("Unknown admin operation: " + operation)
 
-    def request_admin_action(self, room: str, target: str, operation: str, requester: str, announce_room: bool = False):
+    def request_admin_action(self, room: str, target: str, operation: str, requester: str, announce_room: bool = False, private_confirmation: bool = False):
         """Send moderation request and report success only after server confirmation."""
         role_by_operation = {
             "kick": "kicked", "ban": "outcast", "member": "member",
@@ -14004,6 +14533,7 @@ class TalkinBot:
         with self.pending_admin_lock:
             self.pending_admin_actions[key] = {
                 **marker, "announced": False, "announce_room": bool(announce_room),
+                "private_confirmation": bool(private_confirmation),
                 "previous_role": self.room_users.get(room, {}).get(target),
             }
         if operation in ("ban", "kick"):
@@ -14150,7 +14680,20 @@ class TalkinBot:
         requested_type = str(media_type or "").strip().lower()
         uploaded_official = bool(local_path)
         if local_path:
+            if requested_type == "audio":
+                try:
+                    upload_path = Path(local_path)
+                    upload_bytes = upload_path.stat().st_size if upload_path.is_file() else 0
+                except Exception:
+                    upload_bytes = 0
+                self.log(
+                    "[MUSIC][SHARE] official private upload starting",
+                    "target=", _norm_user(username), "filename=", Path(local_path).name,
+                    "file_bytes=", upload_bytes,
+                )
             media_url = self._upload_private_media_official(local_path, username, requested_type)
+            if requested_type == "audio":
+                self.log("[MUSIC][SHARE] official private upload returned URL", "target=", _norm_user(username), "url_present=", bool(media_url))
         if not username or _norm_user(username) == _norm_user(BOT_ID) or not media_url:
             return False
         if requested_type not in {"audio", "image", "video", "file"}:
@@ -16322,49 +16865,115 @@ class TalkinBot:
         # definitive failure. The native owners_list request below decides.
         return True
 
-    def _start_inv_roster_collection(self, room, response_room="", response_to=""):
-        """Merge the complete room-membership roster with native role lists.
-        Database membership preserves offline users; owners_list independently
-        verifies the bot's current owner permission before any invite is sent.
-        """
+    def _start_inv_roster_collection(self, room, response_room="", response_to="", mode="classic"):
+        """Request the three authoritative live role lists used by l@o/l@a/l@m."""
         room = str(room or "").strip()
         if not room:
             return False
-        key = _norm_room(room)
-        # Seed the invitation set from the room's complete membership table.
-        # In several Talkin builds owners_list/admins_list/members_list are
-        # presence-filtered and omit offline accounts. The native owners_list
-        # request below is STILL required to authorize the bot as room owner;
-        # DB/persisted membership is used only to avoid losing offline targets.
-        seeded = {}
-        try:
-            for item in self._settings_room_users(room):
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("username") or "").strip().lstrip("@")
-                key_user = _norm_user(name)
-                if not name or not key_user or key_user == _norm_user(BOT_ID):
-                    continue
-                seeded[key_user] = {
-                    "username": name,
-                    "role": str(item.get("role") or "member").strip().lower() or "member",
-                    "user_id": str(item.get("user_id") or ""),
-                }
-        except Exception as exc:
-            self.log("[INV] complete room roster seed failed:", room, repr(exc))
         state = {
             "room": room,
             "response_room": str(response_room or "").strip(),
             "response_to": str(response_to or "").strip(),
             "queue": ["o", "a", "m"],
             "current": "",
-            "users": seeded,
+            "users": {},
+            "category_users": {"o": set(), "a": set(), "m": set()},
             "bot_is_owner": False,
+            "mode": str(mode or "classic"),
             "started_at": time.time(),
         }
-        self.log("[INV] seeded complete room roster (offline-capable):", room, len(seeded))
+        self.log("[INV] requesting live owners/admins/members lists from the server:", room)
         self._inv_roster_pending = state
+        self._trace_room_connection(
+            "INVITE_ROSTER_COLLECTION_STARTED",
+            mode=state["mode"],
+            room=room,
+            categories=(
+                ["occupants_list"] if state["mode"] == "system"
+                else ["owners_list", "admins_list", "members_list"]
+            ),
+        )
+        if state["mode"] == "system":
+            return self._request_system_roster_once(state)
         return self._request_next_inv_roster_category()
+
+    def _request_system_roster_once(self, state):
+        """Collect one complete room roster; system invite sending waits for its reply."""
+        if not SYSTEM_ADMIN_INVITES_ENABLED:
+            self._inv_roster_pending = None
+            with self.invite_lock:
+                self.invite_pending = False
+                self.invite_silent_master = False
+            self.log("[SYSTEM-INV] disabled; roster collection not started")
+            return False
+        room = str((state or {}).get("room") or "").strip()
+        if not room:
+            return False
+        request_id = secrets.token_urlsafe(15)[:20]
+        room_key = _norm_room(room)
+        pending_lists = getattr(self, "_pending_room_lists", None)
+        if not isinstance(pending_lists, dict):
+            pending_lists = self._pending_room_lists = {}
+        pending_lists[room_key] = {
+            "room": room,
+            "code": "system_all",
+            "sender": state.get("response_to") or BOT_MASTER,
+            "request_type": "occupants_list",
+            "request_id": request_id,
+            "requested_at": time.time(),
+            "request_mode": "app",
+            "invite_collect": True,
+            "system_all_collect": True,
+            "complete_users": True,
+        }
+        self._trace_room_connection(
+            "INVITE_ROSTER_REQUEST_STARTED",
+            mode="system",
+            room=room,
+            category="occupants_list",
+            request_id=request_id,
+            timeout_seconds=15,
+        )
+        try:
+            sent = self.send_query(encode_query(
+                "room_admin",
+                type_="occupants_list",
+                room=room,
+                to="username",
+                value="none",
+                id_=request_id,
+            ))
+            if sent is False:
+                raise RuntimeError("complete roster request was not queued")
+            timer = threading.Timer(
+                15.0, self._room_list_request_timeout,
+                args=(room_key, request_id),
+            )
+            timer.daemon = True
+            pending_lists[room_key]["timer"] = timer
+            timer.start()
+            self.log(
+                "[SYSTEM-INV] collection phase started; requested one complete occupants roster:",
+                room, "request_id=", request_id,
+            )
+            return True
+        except Exception as exc:
+            pending_lists.pop(room_key, None)
+            self._inv_roster_pending = None
+            with self.invite_lock:
+                self.invite_pending = False
+                self.invite_silent_master = False
+            self.log("[SYSTEM-INV] complete roster request failed; no commands sent:", repr(exc))
+            recipient = str(state.get("response_to") or BOT_MASTER or "").strip()
+            if recipient:
+                try:
+                    self.send_private_text(
+                        recipient,
+                        f"⚠️ تعذر بدء جمع أعضاء {room}؛ لم يبدأ إرسال أوامر الدعوة.",
+                    )
+                except Exception:
+                    pass
+            return False
 
     def _request_next_inv_roster_category(self):
         state = getattr(self, "_inv_roster_pending", None)
@@ -16381,9 +16990,20 @@ class TalkinBot:
                     self.invite_silent_master = False
                 self._inv_roster_pending = None
                 return False
-            names = [u["username"] for u in users if u.get("username") and _norm_user(u.get("username")) != _norm_user(BOT_ID)]
+            bot_keys = {_norm_user(BOT_ID), _norm_user(PRIMARY_BOT_ID), _norm_user(getattr(self, "bot_id", ""))}
+            bot_keys.discard("")
+            names = [u["username"] for u in users if u.get("username") and _norm_user(u.get("username")) not in bot_keys]
             if not names:
-                self.send_room_text(room, "📭 لم يتم العثور على أعضاء أو مشرفين أو أونرات لإرسال الدعوات لهم.")
+                self.send_room_text(
+                    room,
+                    f"📋 إعدادات الغرفة {room}\n"
+                    "━━━━━━━━━━━━\n"
+                    "👥 إجمالي الأعضاء: 0\n"
+                    "👑 الأونرات: 0\n"
+                    "🛡️ المشرفين: 0\n"
+                    "👤 الأعضاء: 0\n"
+                    "━━━━━━━━━━━━",
+                )
                 with self.invite_lock:
                     self.invite_pending = False
                     self.invite_silent_master = False
@@ -16392,14 +17012,44 @@ class TalkinBot:
             # Store the complete live roster before starting invitations.
             self.room_users[room] = {u["username"]: u.get("role", "member") for u in users}
             _remember_roster(room, users)
+            category_users = state.get("category_users") or {}
+            owner_roles = {"owner", "creator", "room_owner", "room_creator", "host"}
+            admin_roles = {"admin", "moderator", "mod"}
+            member_roles = {"member", "user", "none", ""}
+            owner_keys = {_norm_user(u.get("username")) for u in users if str(u.get("role") or "").casefold() in owner_roles}
+            admin_keys = {_norm_user(u.get("username")) for u in users if str(u.get("role") or "").casefold() in admin_roles}
+            all_keys = {_norm_user(user.get("username")) for user in users if user.get("username")}
+            admin_keys.difference_update(owner_keys)
+            member_keys = {_norm_user(u.get("username")) for u in users if str(u.get("role") or "").casefold() in member_roles} - owner_keys - admin_keys
+            roster_counts = {
+                "owners": len(owner_keys), "admins": len(admin_keys), "members": len(member_keys),
+                "others": len(all_keys - owner_keys - admin_keys - member_keys), "total": len(all_keys),
+            }
             self.invite_room = room
             self.invite_sent.clear()
-            threading.Thread(
-                target=self._finish_invites,
-                args=(room, names),
-                name="talkin-complete-room-invites",
-                daemon=True,
-            ).start()
+            self._trace_room_connection(
+                "INVITE_ROSTER_COLLECTION_COMPLETE",
+                mode=str(state.get("mode") or "classic"),
+                room=room,
+                unique_targets=len(names),
+                owners=roster_counts["owners"],
+                admins=roster_counts["admins"],
+                members=roster_counts["members"],
+            )
+            if str(state.get("mode") or "classic") == "system":
+                threading.Thread(
+                    target=self._finish_system_invites,
+                    args=(room, names, state.get("response_to") or BOT_MASTER, roster_counts),
+                    name="talkin-system-room-invites",
+                    daemon=True,
+                ).start()
+            else:
+                threading.Thread(
+                    target=self._finish_invites,
+                    args=(room, names, roster_counts),
+                    name="talkin-complete-room-invites",
+                    daemon=True,
+                ).start()
             self._inv_roster_pending = None
             return True
 
@@ -16407,20 +17057,75 @@ class TalkinBot:
         state["queue"] = queue
         state["current"] = code
         request_types = {"o": "owners_list", "a": "admins_list", "m": "members_list"}
-        request_type = request_types[code]
+        request_type = request_types.get(code)
+        if not request_type:
+            self.log("[INV] invalid roster category:", code)
+            self._inv_roster_pending = None
+            with self.invite_lock:
+                self.invite_pending = False
+                self.invite_silent_master = False
+            return False
         request_id = secrets.token_urlsafe(15)[:20]
+        self._trace_room_connection(
+            "INVITE_ROSTER_REQUEST_STARTED",
+            mode=str(state.get("mode") or "classic"),
+            room=str(state.get("room") or ""),
+            category=request_type,
+            request_id=request_id,
+            timeout_seconds=10,
+        )
         self._pending_room_lists[_norm_room(state["room"])] = {
             "room": state["room"], "code": code, "sender": state.get("response_to") or BOT_MASTER,
             "request_type": request_type, "request_id": request_id,
-            "requested_at": time.time(), "invite_collect": True,
+            "requested_at": time.time(), "request_mode": "app", "invite_collect": True,
             "complete_users": True,
         }
-        self.send_query(encode_query(
-            "room_admin", type_=request_type, room=state["room"],
-            to=BOT_ID, value="none", id_=request_id
-        ))
-        self.log("[INV] requesting complete category:", request_type, state["room"])
+        try:
+            self.send_query(encode_query(
+                "room_admin", type_=request_type, room=state["room"],
+                to="username", value="none", id_=request_id
+            ))
+            timer = threading.Timer(
+                10.0, self._room_list_request_timeout,
+                args=(_norm_room(state["room"]), request_id),
+            )
+            timer.daemon = True
+            self._pending_room_lists[_norm_room(state["room"])]["timer"] = timer
+            timer.start()
+            self.log("[INV] requesting complete category:", request_type, state["room"],
+                     "target=app", "request_id=", request_id)
+        except Exception as exc:
+            self.log("[INV] category request failed:", request_type, state["room"], repr(exc))
+            self._trace_room_connection(
+                "INVITE_ROSTER_REQUEST_SEND_FAILED",
+                mode=str(state.get("mode") or "classic"),
+                room=str(state.get("room") or ""),
+                category=request_type,
+                error=self._redact_connection_secrets(exc),
+            )
+            self._pending_room_lists.pop(_norm_room(state["room"]), None)
+            with self.invite_lock:
+                self.invite_pending = False
+                self.invite_silent_master = False
+            self._inv_roster_pending = None
+            self.send_room_text(
+                str(state.get("response_room") or state["room"]),
+                "⚠️ تعذر طلب قوائم الغرفة من الخادم؛ لم تبدأ الدعوات.",
+            )
         return True
+
+    def _log_inv_diagnostic(self, detail):
+        """Write compact inv diagnostics to the normal log and always to stdout."""
+        line = f"[INV-DIAG] pid={os.getpid()} {detail}"
+        try:
+            self.log(line)
+        except Exception:
+            pass
+        if QUIET_MODE and not DEBUG:
+            try:
+                print(line, flush=True)
+            except Exception:
+                pass
 
     def request_occupants(self, room: str = "", silent_master: bool = False, response_room: str = "", response_to: str = ""):
 
@@ -16437,33 +17142,50 @@ class TalkinBot:
             elif response_room:
                 self.send_room_text(response_room, "🛑 الدعوات متوقفة حالياً.")
             return
+        command_room = str(room or self.room or "").strip()
+        response_room = str(response_room or "").strip()
+        response_to = str(response_to or "").strip()
+        phase = str((getattr(self, "_inv_roster_pending", None) or {}).get("current") or "idle")
+        self._log_inv_diagnostic(
+            f"command room={command_room!r} response={'room' if response_room else 'private'} "
+            f"invite_pending={bool(getattr(self, 'invite_pending', False))} phase={phase}"
+        )
+        now = time.time()
         with self.invite_lock:
+            completed = getattr(self, "_invite_room_completed_at", None)
+            if not isinstance(completed, dict):
+                completed = self._invite_room_completed_at = {}
+            room_key = _norm_room(command_room)
+            remaining = 300.0 - (now - float(completed.get(room_key, 0) or 0))
+            if remaining > 0:
+                self._log_inv_diagnostic(
+                    f"ignored reason=cooldown room={command_room!r} remaining={remaining:.1f}s"
+                )
+                return
             if self.invite_pending:
-                msg = "⏳ ما زلت أجمع معلومات الغرف، انتظر حتى تكتمل العملية."
-                if response_room:
-                    self.send_room_text(response_room, msg)
-                elif response_to:
-                    self.send_private_text(response_to, msg)
-                else:
-                    self.send_private_text(BOT_MASTER, msg)
+                self._log_inv_diagnostic(
+                    f"ignored reason=operation-active room={command_room!r} "
+                    f"active_room={getattr(self, 'invite_room', '')!r} phase={phase}"
+                )
                 return
             self.invite_pending = True
             self.invite_silent_master = bool(silent_master)
-            self.invite_room = str(room or self.room or "").strip()
+            self.invite_room = command_room
             self.invite_sent.clear()
+            self._inv_operation_id = secrets.token_hex(4)
+            self._log_inv_diagnostic(
+                f"accepted op={self._inv_operation_id} room={command_room!r} "
+                f"response={'room' if response_room else 'private'}"
+            )
 
         command_room = self.invite_room
-        response_room = str(response_room or "").strip()
-        response_to = str(response_to or "").strip()
 
         # `inv` is strictly owner-only, but the cached role is NOT used
         # to reject the bot because it can be stale/wrong. The native
         # owners_list response below is the authoritative check.
-        # inv progress is always announced in the same room where the command
-        # was issued.  Mark the management command as replied so the generic
-        # fallback message is not emitted.
-        if response_room:
-            self.send_room_text(response_room, "⏳ جاري جمع القوائم...\n📋 الأونرات والمشرفين والأعضاء، وبعد اكتمالها ستبدأ الدعوات.")
+        # The accepted inv operation reports only one final count after the
+        # invitations finish; duplicate/pending inv commands stay silent.
+        # Mark the management command as replied to suppress generic fallback.
         if getattr(self, "_master_reply_local", None) is not None:
             try:
                 self._master_reply_local.replied = True
@@ -16569,27 +17291,226 @@ class TalkinBot:
                 self.invite_pending = False
                 self.invite_silent_master = False
 
-    def send_native_system_invite(self, username: str, room: str):
-        """Send the same live-seat invitation query as Talkinchat 5.8.3.
+    def _is_system_invite_admin_reply(self, sender, room="", recipient="", sender_role=""):
+        """Recognize only the platform/admin reply during a recent slash-invite batch.
 
-        The APK's ``C2523c.m3253q`` builds a Query with:
-            action=room_stream, type=invite, to=<username>, room=<room name>
-        It is not the generic ``sent_invitation`` event and does not require a
-        Supabase RPC or a numeric room id.
+        Talkin hides slash commands from ordinary room chat. Its system/admin
+        response may still reach the bot as a message; ignore that response so
+        it is never routed through normal command verification.
+        """
+        if not SYSTEM_ADMIN_INVITES_ENABLED:
+            return False
+        now = time.time()
+        guards = getattr(self, "_system_invite_reply_guard", {})
+        if not isinstance(guards, dict):
+            return False
+        active = False
+        for key, state in list(guards.items()):
+            if not isinstance(state, dict) or float(state.get("expires_at", 0) or 0) < now:
+                guards.pop(key, None)
+                continue
+            if room and key == _norm_room(room):
+                active = True
+                break
+            if not room:
+                active = True
+        if not active:
+            return False
+
+        configured = {
+            _norm_user(item)
+            for item in os.getenv("TALKIN_SYSTEM_ADMIN_USERS", "").split(",")
+            if str(item or "").strip()
+        }
+        configured.update({"admin", "administrator", "system", "server", "talkinadmin", "chatpadmin"})
+        sender_values = sender if isinstance(sender, (list, tuple, set)) else (sender,)
+        sender_keys = {_norm_user(value) for value in sender_values if _norm_user(value)}
+        recipient_key = _norm_user(recipient)
+        role_key = _norm_user(sender_role)
+        system_roles = {"system", "server", "administrator", "platformadmin", "systemadmin"}
+        # An explicit platform/admin sender is preferred. A reply directly
+        # addressed to this bot or marked as a platform/system role is also
+        # ignored, but ordinary room-admin/member messages are left untouched.
+        return bool(
+            bool(sender_keys & configured)
+            or role_key in system_roles
+            or (recipient_key and recipient_key == _norm_user(BOT_ID))
+        )
+
+    def _send_system_invite_command(self, room, username):
+        """Send only the hidden /inv@username command; the chat admin handles the invite."""
+        if not SYSTEM_ADMIN_INVITES_ENABLED:
+            self.log("[SYSTEM-INV] disabled; no room command sent")
+            return False
+        room = str(room or "").strip()
+        username = str(username or "").strip().lstrip("@")
+        if not room or not username:
+            return False
+        command = f"/inv@{username}"
+        room_key = _norm_room(room)
+        guards = getattr(self, "_system_invite_reply_guard", None)
+        if not isinstance(guards, dict):
+            guards = self._system_invite_reply_guard = {}
+        # Set the guard before writing the command: the admin can answer quickly.
+        guards[room_key] = {
+            "expires_at": time.time() + 30.0,
+            "last_target": username,
+            "last_sent_at": time.time(),
+        }
+        # Use the same standard room-text packet path as Talkin1's `قل`
+        # command and ordinary room messages. Do not localize or rewrite the
+        # slash command; the system admin must receive its exact literal text.
+        sent = self._send_text_packets("room_message", command, room=room)
+        if sent is False:
+            self.log("[SYSTEM-INV] hidden command was not queued:", room, username)
+            return False
+        self.log("[SYSTEM-INV] hidden /inv command queued:", room, username)
+        return True
+
+    def _finish_system_invites(self, room, usernames, report_to="", roster_counts=None):
+        """Send one hidden /inv@username command per authoritative room member."""
+        if not SYSTEM_ADMIN_INVITES_ENABLED:
+            with self.invite_lock:
+                self.invite_pending = False
+                self.invite_silent_master = False
+            self.log("[SYSTEM-INV] disabled; invite worker stopped without sending")
+            return False
+        room = str(room or "").strip()
+        report_to = str(report_to or BOT_MASTER or "").strip()
+        self._system_invite_last_role_counts = dict(roster_counts or {})
+        unique = []
+        seen = set()
+        for raw in usernames or []:
+            name = str(raw or "").strip().lstrip("@")
+            key = _norm_user(name)
+            if name and key and key != _norm_user(BOT_ID) and key not in seen:
+                seen.add(key)
+                unique.append(name)
+        sent_count = failed_count = 0
+        try:
+            delay = max(0.5, float(os.getenv("SYSTEM_INVITE_SEND_INTERVAL_SECONDS", "1.0") or 1.0))
+        except (TypeError, ValueError):
+            delay = 1.0
+        try:
+            for index, username in enumerate(unique):
+                if not getattr(self, "invites_enabled", True):
+                    break
+                if not getattr(self, "ws", None):
+                    remaining = len(unique) - index
+                    failed_count += remaining
+                    self.log(f"[SYSTEM-INV] stopped: WebSocket unavailable; unsent={remaining}")
+                    break
+                try:
+                    if self._send_system_invite_command(room, username):
+                        sent_count += 1
+                    else:
+                        failed_count += 1
+                except Exception as exc:
+                    failed_count += 1
+                    self.log("[SYSTEM-INV] send failed:", room, username, repr(exc))
+                    if isinstance(exc, RuntimeError) and "WebSocket is not connected" in str(exc):
+                        remaining = len(unique) - index - 1
+                        failed_count += remaining
+                        self.log(f"[SYSTEM-INV] stopped after transport loss; unsent={remaining}")
+                        break
+                if index + 1 < len(unique):
+                    time.sleep(delay)
+            # Keep the admin-reply filter alive briefly after the final command.
+            guard = getattr(self, "_system_invite_reply_guard", {}).get(_norm_room(room))
+            if isinstance(guard, dict):
+                guard["expires_at"] = time.time() + 12.0
+            role_counts = getattr(self, "_system_invite_last_role_counts", {})
+            role_counts = role_counts if isinstance(role_counts, dict) else {}
+            summary = (
+                f"✅ انتهى إرسال أوامر الدعوة النظامية للغرفة: {room}\n"
+                f"👑 الأونرات: {int(role_counts.get('owners', 0) or 0)}\n"
+                f"🛡️ المشرفون: {int(role_counts.get('admins', 0) or 0)}\n"
+                f"👤 الأعضاء: {int(role_counts.get('members', 0) or 0)}\n"
+                f"📨 أوامر /inv المرسلة: {sent_count}\n"
+                f"⚠️ تعذر إرسالها: {failed_count}\n"
+                "ℹ️ البوت أرسل الأمر داخل الغرفة فقط؛ أدمن الشات يتولى دعوة الانضمام."
+            )
+            if report_to:
+                try:
+                    self.send_private_text(report_to, summary)
+                except Exception as exc:
+                    self.log("[SYSTEM-INV] final private report failed:", repr(exc))
+            else:
+                self.log("[SYSTEM-INV] final report (no private recipient configured):", summary.replace("\n", " | "))
+        finally:
+            with self.invite_lock:
+                self.invite_pending = False
+                self.invite_silent_master = False
+                self._system_invite_completed_at[_norm_room(room)] = time.time()
+
+    def _request_system_invites(self, room, sender):
+        """Collect owners/admins/members with the existing native roster queries,
+        then dispatch hidden /inv@username commands without touching `inv` worker.
+        """
+        if not SYSTEM_ADMIN_INVITES_ENABLED:
+            self.send_private_text(str(sender or "").strip(), "⛔ تم إيقاف نظام دعوات الأدمن الجديدة؛ أمر inv القديم لم يتغير.")
+            return False
+        room = str(room or "").strip()
+        sender = str(sender or "").strip()
+        if not room:
+            self.send_private_text(sender, "⚠️ نفّذ «دعوات نظام» داخل الغرفة المطلوبة.")
+            return False
+        if not getattr(self, "invites_enabled", True):
+            self.send_room_text(room, "🛑 الدعوات متوقفة حالياً. أرسل للماستر: تشغيل الدعوات")
+            return False
+        if not getattr(self, "ws", None):
+            self.send_room_text(room, "⚠️ اتصال البوت بالخادم غير متاح حالياً.")
+            return False
+        room_key = _norm_room(room)
+        last_done = float(getattr(self, "_system_invite_completed_at", {}).get(room_key, 0) or 0)
+        try:
+            cooldown = max(0.0, float(os.getenv("SYSTEM_INVITE_COOLDOWN_SECONDS", "60") or 60))
+        except (TypeError, ValueError):
+            cooldown = 60.0
+        remaining = cooldown - (time.time() - last_done)
+        if remaining > 0:
+            self.send_private_text(sender, f"⏳ انتظر {int(remaining) + 1} ثانية قبل إعادة دعوات النظام لهذه الغرفة.")
+            return False
+        with self.invite_lock:
+            if self.invite_pending:
+                self.send_private_text(sender, "⏳ توجد عملية دعوات أخرى قيد التنفيذ؛ حاول بعد انتهائها.")
+                return False
+            self.invite_pending = True
+            self.invite_silent_master = False
+            self.invite_room = room
+        self._inv_roster_pending = None
+        self.send_private_text(sender, f"⏳ أجمع الأونرات والمشرفين والأعضاء من خادم Talkin في {room}، ثم أرسل أوامر الدعوة المخفية.")
+        started = self._start_inv_roster_collection(
+            room, response_room=room, response_to=sender, mode="system"
+        )
+        if not started and getattr(self, "invite_pending", False):
+            with self.invite_lock:
+                self.invite_pending = False
+                self.invite_silent_master = False
+        return bool(started)
+
+    def send_native_system_invite(self, username: str, room: str):
+        """Send Talkin's existing room_stream/type=invite live-seat invitation.
+
+        This is intentionally retained for the live broadcast/presenter path;
+        room membership invitations use the separate XMPP MUC implementation.
         """
         username = str(username or "").strip().lstrip("@")
         room = str(room or "").strip()
         if not username or not room:
             return False, "username و room مطلوبان"
         try:
-            self.send_query(encode_query(
+            sent = self.send_query(encode_query(
                 STREAM_ROOM_ACTION,
                 type_="invite",
                 to=username,
                 room=room,
             ))
-            self.log("[STREAM] app-compatible invitation sent:", username, room)
-            return True, "ok"
+            if sent is False:
+                self.log("[INV] native room invite packet was not sent:", username, "room=", room)
+                return False, "transport rejected packet"
+            self.log("[INV] native room invite packet queued:", username, "room=", room)
+            return True, "queued"
         except Exception as e:
             detail = repr(e)
             self.log("[STREAM] invitation exception:", username, detail)
@@ -16714,10 +17635,11 @@ class TalkinBot:
         return out
 
     def _extract_room_list_users(self, result):
-        """Extract actual users[]/RoomAdmin UserItem records from the APK response."""
-        candidates=[]
-        # ResultMessage.users[] is the primary source for members_list/
-        # admins_list/owners_list on the APK protocol.
+        """Decode exactly one server roster source, deduplicating by username."""
+        candidates = []
+        # Prefer the single ResultMessage.users list. RoomAdmin is only a
+        # fallback when that list is absent/unreadable; never concatenate the
+        # two overlapping representations of the same room roster.
         rv=result.get("users") or []
         if isinstance(rv, dict):
             candidates.append(rv)
@@ -16725,26 +17647,35 @@ class TalkinBot:
             candidates.extend(rv)
         else:
             candidates.append(rv)
-        # Some server builds wrap users under RoomAdmin. Keep this as a
-        # fallback only; it does not change the request protocol.
+        def decode_unique(items):
+            out = {}
+            priorities = {"": 0, "none": 1, "unknown": 1, "member": 2, "user": 2,
+                          "mod": 3, "moderator": 3, "admin": 3,
+                          "owner": 4, "creator": 4, "room_owner": 4, "room_creator": 4, "host": 4}
+            for item in items:
+                for user in self._decode_user_item_candidate(item):
+                    key = _norm_user(user.get("username"))
+                    if not key:
+                        continue
+                    current = out.get(key)
+                    if current is None or priorities.get(str(user.get("role") or "").casefold(), 1) > priorities.get(str(current.get("role") or "").casefold(), 1):
+                        out[key] = user
+            return list(out.values())
+        out = decode_unique(candidates)
+        if out:
+            return out
+
         ra=result.get("room_admin") or {}
+        fallback=[]
         if isinstance(ra, dict):
             for field_no in (11, 10):
-                raw=ra.get(field_no) or []
-                candidates.extend(raw if isinstance(raw, list) else [raw])
-            # Also inspect every bytes/list field because older server builds
-            # used a different RoomAdmin field number for the repeated users.
+                raw=ra.get(field_no) or ra.get(str(field_no)) or []
+                fallback.extend(raw if isinstance(raw, list) else [raw])
             for k,v in ra.items():
-                if k in (10, 11): continue
+                if k in (10, 11, "10", "11"): continue
                 if isinstance(v, (bytes, list, tuple, dict)):
-                    candidates.append(v)
-        out=[]; seen=set()
-        for item in candidates:
-            for u in self._decode_user_item_candidate(item):
-                key=_norm_user(u.get("username"))
-                if key and key not in seen:
-                    seen.add(key); out.append(u)
-        return out
+                    fallback.append(v)
+        return decode_unique(fallback)
 
     def _users_from_room_admin(self, room_admin):
         # Kept for inv/presence compatibility; use the same strict APK parser.
@@ -16755,62 +17686,120 @@ class TalkinBot:
     def _usernames_from_room_admin(self, room_admin):
         return [u["username"] for u in self._users_from_room_admin(room_admin)]
 
-    def _finish_invites(self, room, usernames):
+    def _finish_invites(self, room, usernames, roster_counts=None):
         """Send invitations in a worker so the main receive loop stays alive."""
-        silent_master = bool(self.invite_silent_master)
         response_room = str(getattr(self, "_inv_response_room", "") or "").strip()
         response_to = str(getattr(self, "_inv_response_to", "") or "").strip()
+        operation_id = str(getattr(self, "_inv_operation_id", "") or "legacy")
+        self._log_inv_diagnostic(
+            f"worker-start op={operation_id} room={room!r} unique_targets={len(usernames)} "
+            f"report_to={'room' if response_room else 'private'}"
+        )
         count = 0
+        muc_queued_users = set()
+        fallback_sent = 0
         try:
-            for username in usernames:
+            if getattr(self, "invites_enabled", True):
                 try:
-                    if not getattr(self, "invites_enabled", True):
-                        self.log("[INV] stopped: invitations disabled by master")
-                        break
-                    if self.send_private_invite(username, room):
-                        count += 1
-                    # Small pacing gap, but never blocks the WebSocket reader.
-                    # Avoid a burst of private-message packets for large rooms;
-                    # aggressive invitation loops can trigger gateway disconnects.
-                    time.sleep(max(0.1, float(os.getenv("INVITE_SEND_INTERVAL_SECONDS", "0.4"))))
-                except Exception as e:
-                    self.log("[INV] failed for", username, repr(e))
-
-            self.log(f"[INV] occupants loaded: {len(usernames)}, invitations sent: {count}")
-            if not silent_master:
-                try:
-                    if count == 0:
-                        msg = (
-                            f"⚠️ لم تُرسل أي دعوة. DB client={'نعم' if self.db.client else 'لا'} | "
-                            f"Supabase room_id={self.db.last_room_id or 'غير موجود'} | "
-                            f"room_members={self.db.last_member_count} | profiles={self.db.last_profile_count} | "
-                            f"آخر خطأ={self.db.last_error or 'راجع سجل البوت'}"
-                        )
-                        if response_room:
-                            self.send_room_text(response_room, msg)
-                        elif response_to:
-                            self.send_private_text(response_to, msg)
-                        else:
-                            self.send_private_text(BOT_MASTER, msg)
-                except Exception:
-                    pass
-                try:
-                    msg = (
-                        f"✅ تم جمع معلومات الغرفة. عدد المستخدمين: {len(usernames)}\n"
-                        f"📨 تم إرسال الدعوة العادية على الخاص إلى: {count} مستخدم."
+                    result = send_room_membership_invites(
+                        BOT_ID,
+                        BOT_PWD,
+                        room,
+                        usernames,
+                        should_continue=lambda: getattr(self, "invites_enabled", True),
+                        timeout=max(10.0, float(os.getenv("INVITE_XMPP_TIMEOUT_SECONDS", "30"))),
                     )
-                    if response_room:
-                        self.send_room_text(response_room, msg)
-                    elif response_to:
-                        self.send_private_text(response_to, msg)
+                    queued_names = result.get("queued_usernames")
+                    if isinstance(queued_names, (list, tuple, set)):
+                        muc_queued_users = {
+                            _norm_user(name) for name in queued_names if _norm_user(name)
+                        }
+                        count = len(muc_queued_users)
                     else:
-                        self.send_private_text(BOT_MASTER, msg)
+                        count = int(result.get("queued", 0) or 0)
+                        muc_queued_users = {
+                            _norm_user(name) for name in usernames[:count] if _norm_user(name)
+                        }
+                    for failure in result.get("failed", []):
+                        self.log("[INV] XMPP membership invitation failed:", failure)
+                    if result.get("stopped"):
+                        self.log("[INV] stopped: invitations disabled by master")
                 except Exception as e:
-                    self.log("[INV] final result failed:", repr(e))
+                    self.log("[INV] XMPP membership invitation session failed:", repr(e))
+            else:
+                self.log("[INV] stopped: invitations disabled by master")
+
+            # If XMPP could not write a MUC invitation for a target (for
+            # example, the host refuses outbound TCP/5222), fall back to the
+            # existing normal Talkin private-message invitation. This is a
+            # text message only; it does not claim to create the native Join
+            # button. Targets with a MUC stanza already written are not sent a
+            # duplicate fallback message.
+            fallback_targets = [
+                name for name in usernames
+                if _norm_user(name) and _norm_user(name) not in muc_queued_users
+            ]
+            if fallback_targets and getattr(self, "invites_enabled", True):
+                self.log(
+                    f"[INV] XMPP unavailable for {len(fallback_targets)} target(s); "
+                    "trying the previous private text invitation"
+                )
+                for index, username in enumerate(fallback_targets):
+                    if not getattr(self, "invites_enabled", True):
+                        break
+                    try:
+                        if self.send_private_invite(username, room):
+                            fallback_sent += 1
+                    except Exception as e:
+                        self.log("[INV] private text fallback failed:", username, repr(e))
+                    if index + 1 < len(fallback_targets):
+                        time.sleep(max(0.0, float(os.getenv(
+                            "INVITE_PRIVATE_FALLBACK_DELAY_SECONDS", "0.35"
+                        ))))
+            self.log(
+                f"[INV] previous private text invitations sent: {fallback_sent}/"
+                f"{len(fallback_targets)} fallback target(s)"
+            )
+            self.log(
+                f"[INV] XMPP MUC invitation stanzas written: {count}/{len(usernames)} "
+                "(stream write only; server delivery is not acknowledged)"
+            )
+            counts = roster_counts if isinstance(roster_counts, dict) else {}
+            total = int(counts.get("total", len(usernames)) or 0)
+            owners = int(counts.get("owners", 0) or 0)
+            admins = int(counts.get("admins", 0) or 0)
+            members = int(counts.get("members", max(0, total - owners - admins)) or 0)
+            msg = (
+                f"📋 إعدادات الغرفة {room}\n"
+                "━━━━━━━━━━━━\n"
+                f"👥 إجمالي الأعضاء: {total}\n"
+                f"👑 الأونرات: {owners}\n"
+                f"🛡️ المشرفين: {admins}\n"
+                f"👤 الأعضاء: {members}\n"
+                "━━━━━━━━━━━━"
+            )
+            self._log_inv_diagnostic(
+                f"final-report op={operation_id} room={room!r} total={total} owners={owners} "
+                f"admins={admins} members={members} muc_invite_stanzas_written={count}/{len(usernames)} "
+                f"private_text_fallback_sent={fallback_sent}/{len(fallback_targets)} "
+                f"destination={'room' if response_room else 'private'}"
+            )
+            try:
+                if response_room:
+                    self.send_room_text(response_room, msg)
+                else:
+                    self.send_private_text(response_to or BOT_MASTER, msg)
+            except Exception as e:
+                self.log("[INV] final result failed:", repr(e))
         finally:
             with self.invite_lock:
+                completed = getattr(self, "_invite_room_completed_at", None)
+                if isinstance(completed, dict):
+                    completed[_norm_room(room)] = time.time()
                 self.invite_pending = False
                 self.invite_silent_master = False
+                if str(getattr(self, "_inv_operation_id", "") or "") == operation_id:
+                    self._inv_operation_id = ""
 
     def _cache_stream_member_event(self, stream_event):
         """Persist member identity carried by Talkin STREAM events.
@@ -16989,7 +17978,7 @@ class TalkinBot:
             self.log("[PROFILE-PHOTO] native roster request failed:", room, type(exc).__name__, str(exc)[:160])
             return False
 
-    def _queue_bot_avatar_room_refresh(self, expected_url=""):
+    def _queue_bot_avatar_room_refresh(self, expected_url="", allow_rejoin=True):
         """Refresh native room rosters after a bot profile-photo change.
 
         The profile_update request changes the account profile. Talkin room
@@ -17044,7 +18033,7 @@ class TalkinBot:
                 # keeps its old avatar cache.  A short leave/rejoin cycle is
                 # the same refresh used by the native client and makes the
                 # server send a fresh UserItem containing the new photo.
-                if os.getenv("BOT_AVATAR_FORCE_ROOM_REJOIN", "0").strip().casefold() not in {
+                if allow_rejoin and os.getenv("BOT_AVATAR_FORCE_ROOM_REJOIN", "0").strip().casefold() not in {
                     "0", "false", "no", "off"
                 }:
                     rejoin_gap = max(1.0, float(os.getenv("BOT_AVATAR_ROOM_REJOIN_DELAY", "1.5")))
@@ -17198,7 +18187,21 @@ class TalkinBot:
                     upload_path = normalized_path
                 else:
                     normalized_path = None
-            uploaded_url = post_upload(upload_path)
+            uploaded_url = ""
+            # A timeout can happen after the server has not received any body,
+            # so retry the upload itself.  The chat_message is sent only once,
+            # after a URL has been obtained, avoiding duplicate attachments.
+            for upload_attempt in range(3):
+                try:
+                    uploaded_url = post_upload(upload_path)
+                except (requests.RequestException, OSError) as exc:
+                    self.log("[MEDIA] private upload transient failure:",
+                             upload_attempt + 1, repr(exc))
+                    uploaded_url = ""
+                if uploaded_url:
+                    break
+                if upload_attempt < 2:
+                    time.sleep(0.8 * (upload_attempt + 1) + random.uniform(0.0, 0.25))
             if not uploaded_url and upload_path != media_path:
                 uploaded_url = post_upload(media_path, strict=True)
             if not uploaded_url:
@@ -17503,6 +18506,21 @@ class TalkinBot:
                 self.send_room_text(room, "⚠️ ارفع البوت أونر ثم أعد المحاولة.")
                 return
 
+        # This handler also sees unrelated/late RoomAdmin replies. The current
+        # `inv` workflow is completed only by _complete_pending_room_list; a
+        # stray reply must never be mistaken for a second invite batch (or send
+        # another private summary) while that batch is still running.
+        if pending_role is None:
+            if getattr(self, "invite_pending", False):
+                state = getattr(self, "_inv_roster_pending", None)
+                phase = state.get("current", "idle") if isinstance(state, dict) else "idle"
+                self._log_inv_diagnostic(
+                    f"ignored unsolicited-roster room={room!r} active_room="
+                    f"{getattr(self, 'invite_room', '')!r} invite_pending=True phase={phase} "
+                    f"decoded_users={len(users_info)}"
+                )
+            return
+
         # Cache the complete room list, including role categories. The disk
         # roster is append/update-only: a transient leave event never erases history.
         if users_info:
@@ -17628,7 +18646,7 @@ class TalkinBot:
             params["api_key"] = AUDIUS_API_KEY
         headers = {"User-Agent": "TalkinBot/24"}
         try:
-            r = requests.get(
+            r = _http_session().get(
                 f"{AUDIUS_API_BASE}/tracks/search",
                 params=params, headers=headers, timeout=AUDIUS_TIMEOUT,
             )
@@ -17678,6 +18696,7 @@ class TalkinBot:
                 "duration": int(track.get("duration") or 0),
                 "url": stream_url,
                 "source": "Audius",
+                "direct_stream": True,
                 "created_at": now,
             }
             cache[key] = {"created_at": now, "value": value}
@@ -17692,126 +18711,236 @@ class TalkinBot:
             return None
 
     def _music_live_source(self, query):
-        """Resolve a direct audio URL for live broadcast without downloading it.
+        """Resolve a direct YouTube audio URL without downloading the video.
 
-        Audius is still preferred by handle_music_command. This method is the
-        fast fallback for YouTube/SoundCloud-style searches: yt-dlp extracts
-        metadata and a playable audio URL only, then LiveKit/FFmpeg consumes the
-        remote stream directly. That removes the full-download-before-play delay.
+        Do not ask yt-dlp to preselect a format here: a forced selector can fail
+        with "Requested format is not available" before we inspect the actual
+        formats returned by the selected YouTube player client. We rank usable
+        audio URLs ourselves and continue through alternative search results.
         """
         if yt_dlp is None:
             return None
         q = str(query or "").strip()
         if not q:
             return None
-        target = q if re.match(r"^https?://", q, re.I) else "ytsearch5:" + q
-        # Direct YouTube URLs are short-lived, so cache only briefly. This
-        # avoids repeating the slow extractor step when the same song is
-        # requested again while keeping the URL fresh enough to play.
+
+        is_url = bool(re.match(r"^https?://", q, re.I))
+        is_youtube_url = bool(re.search(r"(?:youtube\.com|youtu\.be)", q, re.I))
+        if is_url and not is_youtube_url:
+            return None
+
         cache = getattr(self, "_music_direct_cache", None)
         if cache is None:
-            cache = {}
-            self._music_direct_cache = cache
+            cache = self._music_direct_cache = {}
         cache_key = re.sub(r"\s+", " ", q.casefold()).strip()
         cached = cache.get(cache_key)
         if cached and time.time() - float(cached.get("created_at", 0) or 0) < MUSIC_DIRECT_CACHE_TTL:
-            return dict(cached.get("value") or {})
-        errors = []
+            cached_value = dict(cached.get("value") or {})
+            if cached_value.get("url"):
+                return cached_value
 
-        clients = ("android", "web_embedded", "ios", "tv_embedded", "web", "default")
-        for client in clients:
+        cookie_files = [str(path) for path in YOUTUBE_COOKIE_FILES if path and Path(path).is_file()]
+        if not cookie_files and YOUTUBE_COOKIE_FILE and Path(YOUTUBE_COOKIE_FILE).is_file():
+            cookie_files = [str(YOUTUBE_COOKIE_FILE)]
+        cookie_files = cookie_files[:2] if cookie_files else [None]
+
+        # First use yt-dlp's currently recommended client set, then try distinct
+        # player clients as fallbacks. One optional second cookie file is also
+        # retained for deployments that configure two accounts.
+        attempts = [
+            # Let current yt-dlp choose its maintained default clients first.
+            (cookie_files[0], None),
+            # Current YouTube player/client fixes: prefer current TV and embedded
+            # clients; legacy web_safari/tv_simply often return no media formats.
+            (cookie_files[0], "tv_samsung"),
+            (cookie_files[0], "visionos"),
+            (cookie_files[0], "web_embedded"),
+            (cookie_files[0], "android"),
+            (cookie_files[0], "mweb"),
+        ]
+        if len(cookie_files) > 1:
+            attempts.extend([(cookie_files[1], None), (cookie_files[1], "android")])
+        target = q if is_url else "ytsearch12:" + (_music_query_variants(q, limit=2) or [q])[0]
+        js_runtime = _music_js_runtime()
+        results = queue.Queue()
+
+        def resolve_attempt(cookie_file, client):
+            client_label = client or "default"
             try:
                 opts = {
                     "quiet": True,
                     "no_warnings": True,
                     "noplaylist": True,
                     "skip_download": True,
-                    "format": "bestaudio[abr<=192]/bestaudio",
-                    "socket_timeout": 12,
+                    # Explicitly prefer an audio-only format, but allow a combined
+                    # audio/video format when a particular YouTube client exposes
+                    # no standalone audio stream.
+                    "format": "bestaudio/best",
+                    "socket_timeout": 8,
                     "retries": 2,
                     "extractor_retries": 2,
                     "cachedir": False,
                     "check_formats": False,
                     "http_headers": {
-                        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"
                     },
-                    "js_runtimes": {"node": {}},
                     "remote_components": {"ejs": "github"},
                 }
-                if YOUTUBE_COOKIE_FILE:
-                    opts["cookiefile"] = YOUTUBE_COOKIE_FILE
-                if not (target.startswith("http") and "soundcloud.com" in target.lower()):
-                    if client != "native_default":
-                        opts["extractor_args"] = {"youtube": {"player_client": [client]}}
+                youtube_extractor_args = opts.setdefault("extractor_args", {}).setdefault("youtube", {})
+                youtube_extractor_args["player_js_variant"] = ["tv"]
+                if client:
+                    youtube_extractor_args["player_client"] = [client]
+                if js_runtime:
+                    opts["js_runtimes"] = {js_runtime: {}}
+                if cookie_file:
+                    opts["cookiefile"] = cookie_file
+                if YOUTUBE_POT_BASE_URL:
+                    opts.setdefault("extractor_args", {})["youtubepot-bgutilhttp"] = {
+                        "base_url": [YOUTUBE_POT_BASE_URL]
+                    }
+
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(target, download=False)
-                if info and info.get("entries"):
-                    entries = [x for x in (info.get("entries") or []) if x]
-                    info = entries[0] if entries else None
-                if not info:
-                    continue
+                    search_info = ydl.extract_info(target, download=False)
+                    if not isinstance(search_info, dict):
+                        raise RuntimeError("no search result")
+                    if search_info.get("entries"):
+                        ranked = []
+                        for entry in (search_info.get("entries") or []):
+                            if not isinstance(entry, dict):
+                                continue
+                            duration = int(entry.get("duration") or 0)
+                            if duration and duration > MUSIC_MAX_SECONDS:
+                                continue
+                            score = _music_candidate_score(
+                                q, entry.get("title"),
+                                entry.get("uploader") or entry.get("channel") or entry.get("creator"),
+                            )
+                            ranked.append((score, entry))
+                        ranked.sort(key=lambda pair: pair[0], reverse=True)
+                        candidate_infos = []
+                        # A high-ranked result may be unavailable or contain no
+                        # audio for this client. Inspect several before giving up.
+                        for _, selected in ranked[:8]:
+                            selected_url = str(
+                                selected.get("webpage_url") or selected.get("original_url") or selected.get("url") or ""
+                            ).strip()
+                            if not selected_url:
+                                continue
+                            try:
+                                candidate_info = ydl.extract_info(selected_url, download=False)
+                                if isinstance(candidate_info, dict):
+                                    candidate_infos.append(candidate_info)
+                            except Exception:
+                                continue
+                    else:
+                        candidate_infos = [search_info]
 
-                duration = int(info.get("duration") or 0)
-                if duration and duration > MUSIC_MAX_SECONDS:
-                    errors.append(f"{client}: duration>{MUSIC_MAX_SECONDS}")
-                    continue
+                chosen_info = None
+                chosen_url = ""
+                duration_rejected = False
+                for candidate_info in candidate_infos:
+                    duration = int(candidate_info.get("duration") or 0)
+                    if duration and duration > MUSIC_MAX_SECONDS:
+                        duration_rejected = True
+                        continue
 
-                # Prefer a concrete audio-only format URL. Avoid video formats
-                # and avoid extremely large audio choices.
-                formats = []
-                for fmt in (info.get("formats") or []):
-                    if not isinstance(fmt, dict):
-                        continue
-                    url = str(fmt.get("url") or "").strip()
-                    if not url:
-                        continue
-                    acodec = str(fmt.get("acodec") or "").strip()
-                    vcodec = str(fmt.get("vcodec") or "none").strip()
-                    if not acodec or acodec == "none" or vcodec not in ("none", ""):
-                        continue
-                    abr = float(fmt.get("abr") or 0)
-                    size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
-                    if size and int(size) > MUSIC_MAX_BYTES:
-                        continue
-                    if abr and abr > 192:
-                        continue
-                    formats.append(fmt)
+                    usable_formats = []
+                    for fmt in (candidate_info.get("formats") or []):
+                        if not isinstance(fmt, dict):
+                            continue
+                        format_url = str(fmt.get("url") or "").strip()
+                        acodec = str(fmt.get("acodec") or "").strip().casefold()
+                        if not format_url.startswith("http") or not acodec or acodec == "none":
+                            continue
+                        size = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+                        try:
+                            if size and int(size) > MUSIC_MAX_BYTES:
+                                continue
+                        except (TypeError, ValueError):
+                            pass
+                        usable_formats.append(fmt)
 
-                def score(fmt):
-                    abr = float(fmt.get("abr") or 0)
-                    size = int(fmt.get("filesize") or fmt.get("filesize_approx") or 0)
-                    proto = str(fmt.get("protocol") or "").casefold()
-                    # Prefer progressive/direct HTTPS audio, then 128-192 kbps,
-                    # while avoiding large files.
-                    proto_bonus = 2 if proto.startswith("http") else 0
-                    abr_score = -abs(160 - abr) if abr else -50
-                    size_penalty = -(size / (1024 * 1024 * 10)) if size else 0
-                    return (proto_bonus, abr_score, size_penalty)
+                    if usable_formats:
+                        def format_score(fmt):
+                            abr = float(fmt.get("abr") or 0)
+                            protocol = str(fmt.get("protocol") or "").casefold()
+                            vcodec = str(fmt.get("vcodec") or "none").casefold()
+                            audio_only = vcodec in ("none", "")
+                            return (
+                                1 if audio_only else 0,
+                                2 if protocol.startswith("http") else 0,
+                                -abs(160 - abr) if abr else -50,
+                            )
+                        chosen_url = str(max(usable_formats, key=format_score).get("url") or "").strip()
+                    else:
+                        # Some clients expose only a top-level combined A/V URL.
+                        top_url = str(candidate_info.get("url") or "").strip()
+                        top_acodec = str(candidate_info.get("acodec") or "").strip().casefold()
+                        if top_url.startswith("http") and top_acodec not in ("", "none"):
+                            chosen_url = top_url
 
-                chosen = max(formats, key=score) if formats else None
-                direct_url = str((chosen or {}).get("url") or info.get("url") or "").strip()
-                if not direct_url:
-                    continue
-                source = str(info.get("extractor_key") or info.get("extractor") or "YouTube")
+                    if chosen_url:
+                        chosen_info = candidate_info
+                        break
+
+                if not chosen_info or not chosen_url:
+                    if duration_rejected and candidate_infos and all(
+                        int(item.get("duration") or 0) > MUSIC_MAX_SECONDS
+                        for item in candidate_infos
+                    ):
+                        raise RuntimeError("duration limit")
+                    raise RuntimeError("no usable audio URL in the inspected YouTube results")
+
+                duration = int(chosen_info.get("duration") or 0)
                 value = {
-                    "id": str(info.get("id") or ""),
-                    "title": str(info.get("title") or q),
-                    "uploader": str(info.get("uploader") or info.get("channel") or source),
+                    "id": str(chosen_info.get("id") or ""),
+                    "title": str(chosen_info.get("title") or q),
+                    "uploader": str(chosen_info.get("uploader") or chosen_info.get("channel") or "YouTube"),
                     "duration": duration,
-                    "url": direct_url,
-                    "source": source,
+                    "url": chosen_url,
+                    "source_url": str(chosen_info.get("webpage_url") or chosen_info.get("original_url") or target),
+                    "source": "YouTube",
+                    "direct_stream": True,
                 }
+                results.put((value, client_label, None))
+            except Exception as exc:
+                results.put((None, client_label, f"{type(exc).__name__}: {exc}"))
+
+        for cookie_file, client in attempts:
+            threading.Thread(
+                target=resolve_attempt, args=(cookie_file, client), daemon=True,
+                name=f"yt-direct-{client or 'default'}",
+            ).start()
+
+        resolve_timeout = min(14.0, max(6.0, float(os.getenv("MUSIC_DIRECT_RESOLVE_TIMEOUT", "12"))))
+        deadline = time.monotonic() + resolve_timeout
+        errors = []
+        remaining = len(attempts)
+        while remaining:
+            wait_for = deadline - time.monotonic()
+            if wait_for <= 0:
+                break
+            try:
+                value, client, error = results.get(timeout=wait_for)
+            except queue.Empty:
+                break
+            remaining -= 1
+            if error:
+                errors.append(f"{client}: {error}")
+                continue
+            if isinstance(value, dict) and value.get("url"):
                 cache[cache_key] = {"created_at": time.time(), "value": value}
                 if len(cache) > 80:
                     oldest = sorted(cache.items(), key=lambda item: float(item[1].get("created_at", 0) or 0))[:20]
                     for old_key, _ in oldest:
                         cache.pop(old_key, None)
+                self.log("[MUSIC] direct YouTube stream resolved:", value["title"], "client=", client)
                 return dict(value)
-            except Exception as exc:
-                errors.append(f"{client}: {type(exc).__name__}: {exc}")
-                continue
+
+        if remaining:
+            errors.append(f"timeout after {resolve_timeout:.0f}s")
         if errors:
-            self.log("[MUSIC] direct live source failed:", " | ".join(errors[-6:]))
+            self.log("[MUSIC] direct YouTube source failed:", " | ".join(errors[-8:]))
         return None
 
     def _music_fast_sources(self, query, exclude_urls=None):
@@ -17924,11 +19053,35 @@ class TalkinBot:
         if candidate:
             track["attempted_source_urls"] = attempted
             return candidate
+
+        # If direct fallbacks are exhausted, use the established full provider
+        # chain (YouTube retry, SoundCloud, then Internet Archive) as a last resort.
+        query = str(track.get("fallback_search_query") or "").strip()
+        if query and not track.get("fallback_download_attempted"):
+            track["fallback_download_attempted"] = True
+            try:
+                info, local_path = self._music_download(query)
+                local_path = Path(local_path)
+                if local_path.is_file() and local_path.stat().st_size > 4096:
+                    return {
+                        "url": str(local_path),
+                        "title": str((info or {}).get("title") or query),
+                        "uploader": str((info or {}).get("uploader") or "Music"),
+                        "duration": int((info or {}).get("duration") or 0),
+                        "source": str((info or {}).get("source") or "Prepared fallback"),
+                        "local_path": str(local_path),
+                    }
+            except Exception as exc:
+                self.log("[MUSIC] final live fallback download failed:", repr(exc))
         return None
 
     def _music_download_uncached(self,query):
-        """Search/download public audio and return an MP3 ready for TalkinChat.
-        Try fast YouTube and SoundCloud sources first, then Internet Archive audio.
+        """Prepare an MP3: YouTube first, then permitted alternative providers.
+
+        The normal music commands first try a direct YouTube audio URL. If that
+        URL cannot be resolved or accepted by Talkin, this method downloads the
+        same YouTube recording and publishes the prepared MP3. Alternative
+        providers are only tried after the YouTube download fails.
         """
         outdir = BASE_DIR / "generated_music"
         outdir.mkdir(parents=True, exist_ok=True)
@@ -17979,7 +19132,7 @@ class TalkinBot:
                 "-threads", "0",
                 "-i", str(source), "-vn", "-ac", "2", "-ar", "44100",
                 "-codec:a", "libmp3lame", "-b:a", "192k", str(out_mp3)
-            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=90)
+            ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
             if proc.returncode != 0 or not out_mp3.is_file() or out_mp3.stat().st_size <= 4096:
                 detail = " | ".join((proc.stderr or "").strip().splitlines()[-4:])
                 raise RuntimeError("فشل تحويل الصوت إلى MP3: " + detail[:500])
@@ -17987,8 +19140,14 @@ class TalkinBot:
             except Exception: pass
             return out_mp3
 
-        def download_with_ydl(target, label, cookies=False):
+        def download_with_ydl(target, label, cookies=False, cookie_file_override=None):
             if yt_dlp is None:
+                return None
+            target_text = str(target or "").strip().lower()
+            if (str(label or "").lower() != "soundcloud" or
+                    target_text.startswith("ytsearch") or
+                    "youtube.com" in target_text or "youtu.be" in target_text):
+                self.log("[MUSIC] blocked non-SoundCloud download path; YouTube is direct-stream only")
                 return None
             tmpdir = outdir / f".{stamp}_{label}"
             tmpdir.mkdir(parents=True, exist_ok=True)
@@ -18008,8 +19167,8 @@ class TalkinBot:
                 "outtmpl": template,
                 # Brief resolver/API hiccups (including transient DNS errors)
                 # were failing the request on its first network attempt.
-                "socket_timeout": 25, "retries": 4, "fragment_retries": 4,
-                "extractor_retries": 4, "file_access_retries": 3,
+                "socket_timeout": 6, "retries": 0, "fragment_retries": 0,
+                "extractor_retries": 0, "file_access_retries": 0,
                 "cachedir": False, "overwrites": True,
                 "continuedl": True,
                 "concurrent_fragment_downloads": 8,
@@ -18017,49 +19176,18 @@ class TalkinBot:
                 "http_chunk_size": 8 * 1024 * 1024,
                 "http_headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"},
                 "check_formats": False,
-                # The previous code forced Node even when Node 22+ was not
-                # installed. Deno is preferred; Node is enabled only when its
-                # runtime version meets yt-dlp's current minimum.
+                # Node.js 22 is preferred; Deno remains a fallback only when
+                # the deployment has no supported Node runtime.
                 "remote_components": {"ejs": "github"},
                 "match_filter": pre_download_filter,
             }
-            js_runtime = None
-            for runtime_name, executable, minimum in (
-                ("deno", shutil.which("deno"), (2, 3, 0)),
-                ("node", shutil.which("node"), (22, 0, 0)),
-            ):
-                if not executable:
-                    continue
-                try:
-                    runtime_probe = subprocess.run(
-                        [executable, "--version"], capture_output=True, text=True,
-                        timeout=4, check=False,
-                    )
-                    version_text = (runtime_probe.stdout or runtime_probe.stderr or "").strip()
-                    version_match = re.search(r"(\d+)\.(\d+)\.(\d+)", version_text)
-                    if runtime_probe.returncode == 0 and version_match:
-                        actual = tuple(int(part) for part in version_match.groups())
-                        if actual >= minimum:
-                            js_runtime = runtime_name
-                            break
-                except Exception:
-                    continue
+            js_runtime = _music_js_runtime()
             if js_runtime:
                 opts["js_runtimes"] = {js_runtime: {}}
-            if label.startswith("youtube_"):
-                # Clients not currently requiring PO tokens are attempted first;
-                # if the optional bgutil plugin is installed, it can also issue
-                # tokens for the later clients automatically.
-                extractor_args = {"youtube": {"player_client": [label.split("_", 1)[1]]}}
-                if YOUTUBE_POT_BASE_URL:
-                    extractor_args["youtubepot-bgutilhttp"] = {"base_url": [YOUTUBE_POT_BASE_URL]}
-                opts["extractor_args"] = extractor_args
-            if cookies and YOUTUBE_COOKIE_FILE:
-                opts["cookiefile"] = YOUTUBE_COOKIE_FILE
             try:
                 with yt_dlp.YoutubeDL(opts) as ydl:
                     match_score = 0.0
-                    if str(target).startswith(("ytsearch", "scsearch")):
+                    if str(target).startswith("scsearch"):
                         search_result = ydl.extract_info(target, download=False)
                         raw_entries = search_result.get("entries") if isinstance(search_result, dict) else []
                         entries = [x for x in (raw_entries or []) if isinstance(x, dict)]
@@ -18076,16 +19204,49 @@ class TalkinBot:
                         ranked.sort(key=lambda pair: pair[0], reverse=True)
                         if not ranked:
                             raise RuntimeError("لم تظهر نتائج صوتية مناسبة في البحث")
-                        match_score, selected = ranked[0]
-                        selected_url = str(
-                            selected.get("webpage_url") or selected.get("original_url") or selected.get("url") or ""
-                        ).strip()
-                        if not selected_url:
-                            raise RuntimeError("نتيجة البحث لا تحتوي رابطًا قابلًا للتنزيل")
-                        # Resolve and download the exact ranked result, rather
-                        # than downloading result #1 and then labeling it as a
-                        # different entry from the search page.
-                        info = ydl.extract_info(selected_url, download=True)
+                        info = None
+                        candidate_errors = []
+                        # A top SoundCloud result may be DRM-protected or unavailable.
+                        # Try several ranked matches before abandoning this provider.
+                        for candidate_score, selected in ranked[:4]:
+                            selected_url = str(
+                                selected.get("webpage_url") or selected.get("original_url") or selected.get("url") or ""
+                            ).strip()
+                            if not selected_url:
+                                continue
+                            try:
+                                candidate_info = ydl.extract_info(selected_url, download=True)
+                                downloaded_candidates = [
+                                    item for item in tmpdir.iterdir()
+                                    if item.is_file()
+                                    and item.suffix.lower() not in (".part", ".ytdl", ".temp")
+                                    and item.stat().st_size > 4096
+                                ]
+                                if candidate_info and downloaded_candidates:
+                                    info = candidate_info
+                                    match_score = candidate_score
+                                    break
+                                candidate_errors.append(
+                                    f"{str(selected.get('id') or selected_url)[:80]}: no complete audio file"
+                                )
+                            except Exception as candidate_exc:
+                                candidate_errors.append(
+                                    f"{str(selected.get('id') or selected_url)[:80]}: "
+                                    f"{type(candidate_exc).__name__}: {candidate_exc}"
+                                )
+                                # Remove any partial output before trying the next candidate.
+                                for partial in list(tmpdir.iterdir()):
+                                    if partial.is_file():
+                                        try:
+                                            partial.unlink()
+                                        except Exception:
+                                            pass
+                        if not info:
+                            detail = " | ".join(candidate_errors[-4:])
+                            raise RuntimeError(
+                                "لم تنجح نتائج SoundCloud المتاحة"
+                                + (f": {detail[:700]}" if detail else "")
+                            )
                     else:
                         info = ydl.extract_info(target, download=True)
                     if not info:
@@ -18120,34 +19281,181 @@ class TalkinBot:
             t = resolve_public_title(search_query)
             if t: search_query = t
 
-        # Search broadly: Arabic artist names and older tracks are often absent
-        # from the first few YouTube results. Try multiple equivalent queries.
-        if re.match(r"^https?://", query, re.I) and not ("soundcloud.com" in query.lower()):
-            yt_targets = [query]
-        else:
-            variants = _music_query_variants(search_query, limit=5)
-            yt_targets = list(dict.fromkeys("ytsearch10:" + value for value in variants if value))
+        def download_youtube_audio(target):
+            """Download one YouTube result to MP3 using yt-dlp + EJS.
 
-        for target_index, yt_target in enumerate(yt_targets):
-            clients = (
-                ("tv_simply", "android_vr", "web_safari", "default", "mweb", "android", "ios", "web")
-                if target_index == 0 else
-                ("tv_simply", "android_vr", "web_safari", "default", "mweb")
-            )
-            for client in clients:
-                res = download_with_ydl(yt_target, f"youtube_{client}", cookies=True)
-                if res:
-                    info, mp3 = res
-                    for child in outdir.glob(f".{stamp}_*"):
-                        if child.is_dir(): shutil.rmtree(child, ignore_errors=True)
-                    return info, mp3
+            This is deliberately the second stage for .sa/.تشغيل: direct URL
+            first, then a real local audio file if Talkin cannot fetch the CDN URL.
+            """
+            if yt_dlp is None:
+                errors.append("YouTube download: yt-dlp is not installed")
+                return None
+
+            raw_target = str(target or "").strip()
+            if not raw_target:
+                return None
+            is_yt_url = bool(re.search(r"(?:youtube\.com|youtu\.be)", raw_target, re.I))
+            if re.match(r"^https?://", raw_target, re.I) and not is_yt_url:
+                # Spotify etc. are converted to title/artist search below.
+                raw_target = ""
+            if not raw_target:
+                raw_target = "ytsearch1:" + (search_query or str(query or "").strip())
+            elif not is_yt_url:
+                raw_target = "ytsearch1:" + raw_target
+
+            cookie_files = [str(p) for p in YOUTUBE_COOKIE_FILES if p and Path(p).is_file()]
+            if not cookie_files and YOUTUBE_COOKIE_FILE and Path(YOUTUBE_COOKIE_FILE).is_file():
+                cookie_files = [str(YOUTUBE_COOKIE_FILE)]
+            cookie_candidates = (cookie_files[:2] if cookie_files else [None])
+            js_runtime = _music_js_runtime()
+            # Current YouTube clients. The unforced default attempt always comes first.
+            client_candidates = [None, "tv_samsung", "visionos", "web_embedded", "android", "mweb"]
+            attempts = []
+            for cookie_file in cookie_candidates:
+                for client in client_candidates:
+                    attempts.append((cookie_file, client))
+            # Avoid excessive retry time while keeping at least one no-cookie path.
+            attempts = attempts[:10]
+
+            failure_notes = []
+            for attempt_index, (cookie_file, client) in enumerate(attempts, 1):
+                tmpdir = outdir / f".{stamp}_youtube_{attempt_index}"
+                tmpdir.mkdir(parents=True, exist_ok=True)
+                template = str(tmpdir / "youtube.%(ext)s")
+
+                def youtube_download_filter(info, *, incomplete):
+                    try:
+                        duration_value = int(info.get("duration") or 0)
+                    except (TypeError, ValueError):
+                        duration_value = 0
+                    if duration_value and duration_value > MUSIC_MAX_SECONDS:
+                        return f"الأغنية أطول من {MUSIC_MAX_SECONDS} ثانية"
+                    size_value = info.get("filesize") or info.get("filesize_approx") or 0
+                    try:
+                        if size_value and int(size_value) > MUSIC_MAX_BYTES:
+                            return f"حجم المصدر أكبر من {int(MUSIC_MAX_MB)} ميجابايت"
+                    except (TypeError, ValueError):
+                        pass
+                    return None
+
+                opts = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "noplaylist": True,
+                    "format": "bestaudio/best",
+                    "outtmpl": template,
+                    "socket_timeout": 15,
+                    "retries": 2,
+                    "fragment_retries": 2,
+                    "extractor_retries": 2,
+                    "file_access_retries": 1,
+                    "cachedir": False,
+                    "overwrites": True,
+                    "continuedl": True,
+                    "concurrent_fragment_downloads": max(2, min(8, MUSIC_CONCURRENT_FRAGMENTS)),
+                    "buffersize": MUSIC_BUFFER_SIZE,
+                    "http_chunk_size": MUSIC_HTTP_CHUNK_SIZE,
+                    "check_formats": False,
+                    "remote_components": {"ejs": "github"},
+                    "match_filter": youtube_download_filter,
+                    "http_headers": {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"
+                    },
+                }
+                extractor_youtube = opts.setdefault("extractor_args", {}).setdefault("youtube", {})
+                # YouTube's late-November 2026 player update broke the main JS
+                # variant; yt-dlp's 2026.11.23 stable release switched to TV.
+                extractor_youtube["player_js_variant"] = ["tv"]
+                if client:
+                    extractor_youtube["player_client"] = [client]
+                if js_runtime:
+                    opts["js_runtimes"] = {js_runtime: {}}
+                if cookie_file:
+                    opts["cookiefile"] = cookie_file
+                if YOUTUBE_POT_BASE_URL:
+                    opts.setdefault("extractor_args", {})["youtubepot-bgutilhttp"] = {
+                        "base_url": [YOUTUBE_POT_BASE_URL]
+                    }
+
+                try:
+                    self.log(
+                        "[MUSIC][YOUTUBE_DOWNLOAD] attempt", attempt_index,
+                        "client=", client or "default",
+                        "cookies=", bool(cookie_file),
+                        "yt_dlp=", getattr(getattr(yt_dlp, "version", None), "__version__", "installed"),
+                        "JS=", js_runtime or "none",
+                    )
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        downloaded_info = ydl.extract_info(raw_target, download=True)
+                    if isinstance(downloaded_info, dict) and downloaded_info.get("entries"):
+                        downloaded_info = next(
+                            (entry for entry in downloaded_info.get("entries") or [] if isinstance(entry, dict)),
+                            downloaded_info,
+                        )
+                    candidates = [
+                        item for item in tmpdir.iterdir()
+                        if item.is_file()
+                        and item.suffix.lower() not in (".part", ".ytdl", ".temp")
+                        and item.stat().st_size > 4096
+                    ]
+                    if not candidates:
+                        raise RuntimeError("yt-dlp لم ينشئ ملفاً صوتياً مكتملاً")
+                    source_file = max(candidates, key=lambda item: item.stat().st_mtime)
+                    file_bytes = source_file.stat().st_size
+                    if file_bytes > MUSIC_MAX_BYTES:
+                        raise RuntimeError(f"ملف YouTube أكبر من {int(MUSIC_MAX_MB)} ميجابايت")
+                    duration_value = int((downloaded_info or {}).get("duration") or 0)
+                    if duration_value and duration_value > MUSIC_MAX_SECONDS:
+                        raise RuntimeError(f"الأغنية أطول من {MUSIC_MAX_SECONDS} ثانية")
+                    mp3_path = normalize_to_mp3(source_file, duration_value)
+                    for stale_dir in outdir.glob(f".{stamp}_youtube_*"):
+                        if stale_dir.is_dir():
+                            shutil.rmtree(stale_dir, ignore_errors=True)
+                    result_info = {
+                        "id": str((downloaded_info or {}).get("id") or ""),
+                        "title": str((downloaded_info or {}).get("title") or search_query or query),
+                        "uploader": str((downloaded_info or {}).get("uploader") or (downloaded_info or {}).get("channel") or "YouTube"),
+                        "duration": duration_value,
+                        "source_url": str((downloaded_info or {}).get("webpage_url") or (downloaded_info or {}).get("original_url") or (query if is_yt_url else raw_target)),
+                        "source": "YouTube",
+                        "direct_stream": False,
+                    }
+                    self.log(
+                        "[MUSIC][YOUTUBE_DOWNLOAD][SUCCESS] prepared MP3",
+                        result_info["title"][:140], "bytes=", mp3_path.stat().st_size,
+                        "client=", client or "default",
+                    )
+                    return result_info, mp3_path
+                except Exception as youtube_exc:
+                    note = f"{client or 'default'}: {type(youtube_exc).__name__}: {youtube_exc}"
+                    failure_notes.append(note[:350])
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+                    continue
+
+            if failure_notes:
+                detail = " | ".join(failure_notes[-5:])
+                errors.append("YouTube download: " + detail)
+                self.log("[MUSIC][YOUTUBE_DOWNLOAD] all attempts failed:", detail[:1200])
+            return None
+
+        # YouTube fallback: direct remote audio is preferred by the caller;
+        # download a local MP3 before attempting any other catalogue provider.
+        youtube_candidate = download_youtube_audio(query)
+        if youtube_candidate:
+            youtube_info, youtube_mp3 = youtube_candidate
+            for child in outdir.glob(f".{stamp}_*"):
+                if child.is_dir():
+                    shutil.rmtree(child, ignore_errors=True)
+            return youtube_info, youtube_mp3
 
         # Fallback source: SoundCloud (1 result)
         sc_targets = []
         if re.match(r"^https?://", query, re.I) and "soundcloud.com" in query.lower():
             sc_targets = [query]
         elif search_query:
-            sc_targets = ["scsearch5:" + value for value in _music_query_variants(search_query, limit=4)]
+            # More candidates and a second spelling variant help with Arabic titles
+            # while the ranker still checks title/artist similarity before downloading.
+            sc_targets = ["scsearch10:" + value for value in _music_query_variants(search_query, limit=2)]
 
         for target in sc_targets:
             res = download_with_ydl(target, "soundcloud", cookies=False)
@@ -18157,9 +19465,160 @@ class TalkinBot:
                     if child.is_dir(): shutil.rmtree(child, ignore_errors=True)
                 return info, mp3
 
+        # Jamendo: use only tracks whose API response explicitly permits
+        # downloading. Jamendo's catalog is Creative-Commons based; this is an
+        # additional licensed catalog, not a claim that it contains every song.
+        if JAMENDO_CLIENT_ID and search_query:
+            jamendo_tmp = outdir / f".{stamp}_jamendo.mp3"
+            try:
+                jamendo_tracks = {}
+                jamendo_query_errors = []
+                jamendo_invalid_client = False
+                for variant in _music_query_variants(search_query, limit=3):
+                    try:
+                        response = requests.get(
+                            f"{JAMENDO_API_BASE}/tracks/",
+                            params={
+                                "client_id": JAMENDO_CLIENT_ID,
+                                "format": "json",
+                                "limit": 30,
+                                "search": variant,
+                                "type": "single albumtrack",
+                                "audioformat": "mp32",
+                                "audiodlformat": "mp32",
+                                "include": "licenses",
+                                "order": "relevance",
+                            },
+                            headers={"User-Agent": "TalkinBot/1.0 (Jamendo licensed audio search)"},
+                            timeout=(4, JAMENDO_TIMEOUT),
+                        )
+                        response.raise_for_status()
+                        payload = response.json()
+                        api_headers = payload.get("headers") or {}
+                        api_status = str(api_headers.get("status") or "").strip().casefold()
+                        api_code = api_headers.get("code")
+                        api_message = str(
+                            api_headers.get("error_message")
+                            or api_headers.get("message")
+                            or api_headers.get("error")
+                            or payload.get("error")
+                            or ""
+                        ).strip()
+                        if api_status and api_status not in {"success", "ok", "200"}:
+                            detail = f"status={api_status}"
+                            if api_code not in (None, ""):
+                                detail += f", code={api_code}"
+                            if api_message:
+                                detail += f", message={api_message[:240]}"
+                            raise RuntimeError("Jamendo API unsuccessful (" + detail + ")")
+                        if api_code not in (None, 0, "0", 200, "200"):
+                            detail = f"code={api_code}"
+                            if api_message:
+                                detail += f", message={api_message[:240]}"
+                            raise RuntimeError("Jamendo API unsuccessful (" + detail + ")")
+                        rows = payload.get("results") or payload.get("data") or []
+                        for track in rows:
+                            if not isinstance(track, dict):
+                                continue
+                            track_id = str(track.get("id") or "").strip()
+                            if track_id:
+                                jamendo_tracks[track_id] = track
+                    except Exception as variant_exc:
+                        variant_error_text = str(variant_exc)
+                        jamendo_query_errors.append(f"{type(variant_exc).__name__}: {variant_error_text}")
+                        if "code=5" in variant_error_text.casefold() or "invalid client id" in variant_error_text.casefold():
+                            jamendo_invalid_client = True
+                            break
+                        continue
+                if jamendo_query_errors:
+                    self.log("[MUSIC] Jamendo search variants with errors:", " | ".join(jamendo_query_errors[-3:]))
+                if jamendo_invalid_client:
+                    errors.append("Jamendo: Client ID rejected by API (code 5); verify the complete Client ID in the developer portal and host environment.")
+                    self.log("[MUSIC] Jamendo skipped for this request: API rejected JAMENDO_CLIENT_ID (code 5)")
+
+                ranked_jamendo = []
+                for track in jamendo_tracks.values():
+                    allowed = track.get("audiodownload_allowed")
+                    if allowed not in (True, 1, "1", "true", "True"):
+                        continue
+                    download_url = str(track.get("audiodownload") or "").strip()
+                    if not download_url.startswith("https://"):
+                        continue
+                    try:
+                        duration = int(float(track.get("duration") or 0))
+                    except (TypeError, ValueError):
+                        duration = 0
+                    if duration and duration > MUSIC_MAX_SECONDS:
+                        continue
+                    title_text = str(track.get("name") or track.get("track_name") or "").strip()
+                    artist_text = str(track.get("artist_name") or "").strip()
+                    score = _music_candidate_score(search_query, title_text, artist_text)
+                    if score <= 0:
+                        continue
+                    ranked_jamendo.append((score, track, download_url, duration, title_text, artist_text))
+                ranked_jamendo.sort(key=lambda row: row[0], reverse=True)
+
+                candidate_errors = []
+                for score, track, download_url, duration, title_text, artist_text in ranked_jamendo[:5]:
+                    try:
+                        total = 0
+                        with requests.get(
+                            download_url,
+                            headers={"User-Agent": "TalkinBot/1.0 (Jamendo licensed audio)"},
+                            stream=True,
+                            timeout=(5, 18),
+                        ) as audio_response:
+                            audio_response.raise_for_status()
+                            content_type = str(audio_response.headers.get("Content-Type") or "").split(";", 1)[0].lower()
+                            if content_type and not (content_type.startswith("audio/") or content_type in ("application/octet-stream", "binary/octet-stream")):
+                                raise RuntimeError(f"Jamendo returned non-audio content: {content_type}")
+                            with jamendo_tmp.open("wb") as handle:
+                                for chunk in audio_response.iter_content(64 * 1024):
+                                    if not chunk:
+                                        continue
+                                    total += len(chunk)
+                                    if total > MUSIC_MAX_BYTES:
+                                        raise RuntimeError(f"ملف Jamendo أكبر من {int(MUSIC_MAX_MB)} ميجابايت")
+                                    handle.write(chunk)
+                        if total <= 4096:
+                            raise RuntimeError("Jamendo returned an empty/incomplete audio file")
+                        result_path = normalize_to_mp3(jamendo_tmp, duration)
+                        license_value = str(
+                            track.get("license_ccurl") or track.get("license_ccname")
+                            or track.get("license") or "Creative Commons (Jamendo)"
+                        )
+                        track_id = str(track.get("id") or "")
+                        self.log("[MUSIC] licensed fallback source=Jamendo title=", title_text, "score=", score)
+                        return {
+                            "id": track_id,
+                            "title": title_text or search_query,
+                            "uploader": artist_text or "Jamendo artist",
+                            "duration": duration,
+                            "license": license_value,
+                            "source_url": str(track.get("shareurl") or f"https://www.jamendo.com/track/{track_id}"),
+                            "source": "Jamendo",
+                            "match_score": score,
+                        }, result_path
+                    except Exception as candidate_exc:
+                        candidate_errors.append(f"{track.get('id')}: {type(candidate_exc).__name__}: {candidate_exc}")
+                        try:
+                            jamendo_tmp.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                if candidate_errors:
+                    errors.append("Jamendo: " + " | ".join(candidate_errors[-3:]))
+            except Exception as exc:
+                errors.append(f"Jamendo: {type(exc).__name__}: {exc}")
+                self.log("[MUSIC] Jamendo licensed fallback failed:", repr(exc))
+            finally:
+                try:
+                    jamendo_tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
         # Last public fallback for freely available tracks, recitations and
-        # prayers: Internet Archive audio items. This path is used only after
-        # the faster Audius/YouTube/SoundCloud sources fail.
+        # prayers. Inspect multiple relevant Archive records; one unavailable
+        # or incomplete item must not prevent trying the next match.
         archive_tmp = None
         try:
             query_text = re.sub(r"\s+", " ", search_query).strip()
@@ -18168,67 +19627,101 @@ class TalkinBot:
                     "https://archive.org/advancedsearch.php",
                     params=[("q", f"({query_text}) AND mediatype:audio"),
                             ("fl[]", "identifier"), ("fl[]", "title"),
-                            ("rows", "6"), ("output", "json")],
-                    headers={"User-Agent": "TalkinBot/1.0 audio search"}, timeout=(6, 15),
+                            ("fl[]", "creator"), ("rows", "16"), ("output", "json")],
+                    headers={"User-Agent": "TalkinBot/1.0 audio search"}, timeout=(3, 6),
                 )
                 search.raise_for_status()
                 docs = search.json().get("response", {}).get("docs", [])
-                for doc in docs[:6]:
+                docs = sorted(
+                    (doc for doc in docs if isinstance(doc, dict)),
+                    key=lambda doc: _music_candidate_score(
+                        query_text, doc.get("title"), doc.get("creator") or ""
+                    ),
+                    reverse=True,
+                )
+                archive_candidate_errors = []
+                for doc in docs[:10]:
                     identifier = str(doc.get("identifier") or "").strip()
                     if not identifier:
                         continue
-                    metadata_response = requests.get(
-                        f"https://archive.org/metadata/{quote(identifier, safe='')}",
-                        headers={"User-Agent": "TalkinBot/1.0 audio search"}, timeout=(6, 15),
+                    archive_score = _music_candidate_score(
+                        query_text, doc.get("title"), doc.get("creator") or ""
                     )
-                    metadata_response.raise_for_status()
-                    metadata = metadata_response.json()
-                    files = metadata.get("files") or []
-                    audio_files = []
-                    for item in files:
-                        filename = str(item.get("name") or "")
-                        extension = Path(filename).suffix.lower()
-                        size = int(item.get("size") or 0)
-                        if extension in {".mp3", ".m4a", ".ogg", ".opus", ".flac", ".wav", ".webm"} and (not size or size <= MUSIC_MAX_BYTES):
-                            audio_files.append(item)
-                    if not audio_files:
+                    if archive_score < 28:
                         continue
-                    audio_files.sort(key=lambda item: (Path(str(item.get("name") or "")).suffix.lower() != ".mp3", -int(item.get("size") or 0)))
-                    item = audio_files[0]
-                    filename = str(item.get("name") or "")
-                    extension = Path(filename).suffix.lower() or ".audio"
-                    archive_tmp = outdir / f".{stamp}_archive{extension}"
-                    audio_url = f"https://archive.org/download/{quote(identifier, safe='')}/{quote(filename, safe='')}"
-                    with requests.get(audio_url, headers={"User-Agent": "TalkinBot/1.0 audio download"}, stream=True, timeout=(8, 40)) as response:
-                        response.raise_for_status()
+                    try:
+                        metadata_response = requests.get(
+                            f"https://archive.org/metadata/{quote(identifier, safe='')}",
+                            headers={"User-Agent": "TalkinBot/1.0 audio search"}, timeout=(3, 6),
+                        )
+                        metadata_response.raise_for_status()
+                        metadata = metadata_response.json()
+                        files = metadata.get("files") or []
+                        audio_files = []
+                        for item in files:
+                            filename = str(item.get("name") or "")
+                            extension = Path(filename).suffix.lower()
+                            size = int(item.get("size") or 0)
+                            if extension in {".mp3", ".m4a", ".ogg", ".opus", ".flac", ".wav", ".webm"} and (not size or size <= MUSIC_MAX_BYTES):
+                                audio_files.append(item)
+                        if not audio_files:
+                            archive_candidate_errors.append(f"{identifier}: no allowed-size audio file")
+                            continue
+                        audio_files.sort(key=lambda item: (
+                            Path(str(item.get("name") or "")).suffix.lower() != ".mp3",
+                            -int(item.get("size") or 0),
+                        ))
+                        item = audio_files[0]
+                        filename = str(item.get("name") or "")
+                        extension = Path(filename).suffix.lower() or ".audio"
+                        archive_tmp = outdir / f".{stamp}_archive_{hashlib.sha1(identifier.encode('utf-8')).hexdigest()[:8]}{extension}"
+                        audio_url = f"https://archive.org/download/{quote(identifier, safe='')}/{quote(filename, safe='')}"
                         total = 0
-                        with archive_tmp.open("wb") as handle:
-                            for chunk in response.iter_content(64 * 1024):
-                                if not chunk:
-                                    continue
-                                total += len(chunk)
-                                if total > MUSIC_MAX_BYTES:
-                                    raise RuntimeError(f"ملف الأرشيف أكبر من {int(MUSIC_MAX_MB)} ميجابايت")
-                                handle.write(chunk)
-                    if total <= 4096:
-                        raise RuntimeError("ملف الأرشيف الصوتي فارغ أو غير مكتمل")
-                    duration = int(float((metadata.get("metadata") or {}).get("runtime") or 0))
-                    if duration > MUSIC_MAX_SECONDS:
-                        raise RuntimeError(f"الأغنية أطول من {MUSIC_MAX_SECONDS} ثانية")
-                    archive_mp3 = normalize_to_mp3(archive_tmp, duration)
-                    if archive_mp3 != out_mp3:
-                        archive_mp3.replace(out_mp3)
-                    title = str(doc.get("title") or query_text)
-                    creator = str((metadata.get("metadata") or {}).get("creator") or "Internet Archive")
-                    self.log("[MUSIC] fallback source=Internet Archive title=", title)
-                    archive_metadata = metadata.get("metadata") or {}
-                    return {
-                        "id": identifier, "title": title, "uploader": creator,
-                        "duration": duration,
-                        "license": str(archive_metadata.get("licenseurl") or archive_metadata.get("rights") or ""),
-                        "source_url": f"https://archive.org/details/{quote(identifier, safe='')}",
-                        "source": "Internet Archive",
-                    }, out_mp3
+                        with requests.get(
+                            audio_url,
+                            headers={"User-Agent": "TalkinBot/1.0 audio download"},
+                            stream=True, timeout=(4, 18),
+                        ) as response:
+                            response.raise_for_status()
+                            with archive_tmp.open("wb") as handle:
+                                for chunk in response.iter_content(64 * 1024):
+                                    if not chunk:
+                                        continue
+                                    total += len(chunk)
+                                    if total > MUSIC_MAX_BYTES:
+                                        raise RuntimeError(f"ملف الأرشيف أكبر من {int(MUSIC_MAX_MB)} ميجابايت")
+                                    handle.write(chunk)
+                        if total <= 4096:
+                            raise RuntimeError("ملف الأرشيف الصوتي فارغ أو غير مكتمل")
+                        archive_metadata = metadata.get("metadata") or {}
+                        duration = int(float(archive_metadata.get("runtime") or 0))
+                        if duration > MUSIC_MAX_SECONDS:
+                            raise RuntimeError(f"الأغنية أطول من {MUSIC_MAX_SECONDS} ثانية")
+                        archive_mp3 = normalize_to_mp3(archive_tmp, duration)
+                        if archive_mp3 != out_mp3:
+                            archive_mp3.replace(out_mp3)
+                        title = str(doc.get("title") or query_text)
+                        creator = str(archive_metadata.get("creator") or doc.get("creator") or "Internet Archive")
+                        self.log("[MUSIC] fallback source=Internet Archive title=", title, "score=", archive_score)
+                        return {
+                            "id": identifier, "title": title, "uploader": creator,
+                            "duration": duration,
+                            "license": str(archive_metadata.get("licenseurl") or archive_metadata.get("rights") or ""),
+                            "source_url": f"https://archive.org/details/{quote(identifier, safe='')}",
+                            "source": "Internet Archive", "match_score": archive_score,
+                        }, out_mp3
+                    except Exception as candidate_exc:
+                        archive_candidate_errors.append(
+                            f"{identifier}: {type(candidate_exc).__name__}: {candidate_exc}"
+                        )
+                        if archive_tmp is not None:
+                            try:
+                                archive_tmp.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                            archive_tmp = None
+                if archive_candidate_errors:
+                    errors.append("Internet Archive: " + " | ".join(archive_candidate_errors[-4:]))
         except Exception as exc:
             errors.append(f"Internet Archive: {type(exc).__name__}: {exc}")
             self.log("[MUSIC] Internet Archive fallback failed:", repr(exc))
@@ -18245,11 +19738,56 @@ class TalkinBot:
             detail += " | ثبّت yt-dlp[default] في متطلبات الاستضافة"
         if not shutil.which("ffmpeg"):
             detail += " | FFmpeg غير موجود؛ يلزم لتجهيز MP3"
-        if not (shutil.which("deno") or shutil.which("node")):
-            detail += " | لا يوجد Deno أو Node.js 22+ لحل تحديات YouTube الحديثة"
-        if any(token in detail.lower() for token in ("403", "requested format is not available", "po token", "sign in to confirm")):
-            detail += " | قد يلزم مزوّد YouTube PO Token (bgutil) أو Cookies صالحة بحسب حظر عنوان الاستضافة"
-        raise RuntimeError("تعذر تنزيل الأغنية من YouTube." + (f" تفاصيل: {detail[:1500]}" if detail else ""))
+        raise RuntimeError("تعذر الحصول على صوت من المصادر البديلة (SoundCloud / Jamendo / Internet Archive)." + (f" تفاصيل: {detail[:1500]}" if detail else ""))
+
+    def _music_download_alternative_fallback(self, query):
+        """Download YouTube audio first, then alternative providers if needed."""
+        info, path = self._music_download_uncached(query)
+        info = dict(info or {})
+        source = str(info.get("source") or "").strip()
+        source_url = str(info.get("source_url") or "").strip()
+        is_youtube = ("youtube" in source.casefold() or
+                      bool(re.search(r"(?:youtube\.com|youtu\.be)", source_url, re.I)))
+        if is_youtube:
+            self.log("[MUSIC] YouTube-first playback resolved:", info.get("title") or query)
+        else:
+            self.log("[MUSIC] alternative fallback source selected:", source or "unknown")
+        return info, path
+
+    def _music_cached_download(self, query):
+        """Return a local prepared fallback immediately, preferring permanent storage."""
+        query_text = str(query or "").strip()
+        if not query_text:
+            return None
+        outdir = BASE_DIR / "generated_music"
+        outdir.mkdir(parents=True, exist_ok=True)
+        normalized_query = _normalize_music_search_text(query_text)
+        cache_basis = normalized_query or re.sub(r"\s+", " ", query_text.casefold()).strip()
+        cache_key = hashlib.sha256(cache_basis.encode("utf-8")).hexdigest()
+        candidates = []
+        if MUSIC_LIBRARY_ENABLED:
+            candidates.append((MUSIC_LIBRARY_DIR / (cache_key + ".mp3"), MUSIC_LIBRARY_DIR / (cache_key + ".json"), None))
+        candidates.append((MUSIC_CACHE_DIR / (cache_key + ".mp3"), MUSIC_CACHE_DIR / (cache_key + ".json"), MUSIC_FILE_CACHE_TTL))
+        for audio_file, meta_file, max_age in candidates:
+            try:
+                if not audio_file.is_file() or not meta_file.is_file() or audio_file.stat().st_size <= 4096:
+                    continue
+                if max_age is not None and time.time() - audio_file.stat().st_mtime > max_age:
+                    continue
+                metadata = json.loads(meta_file.read_text(encoding="utf-8"))
+                if not isinstance(metadata, dict) or metadata.get("direct_stream"):
+                    continue
+                request_copy = outdir / (uuid.uuid4().hex + ".mp3")
+                shutil.copy2(audio_file, request_copy)
+                try:
+                    os.utime(audio_file, None)
+                except Exception:
+                    pass
+                self.log("[MUSIC] prepared fallback cache hit:", cache_key[:12], "source=", metadata.get("source", "unknown"))
+                return metadata, request_copy
+            except Exception as exc:
+                self.log("[MUSIC] prepared fallback cache read failed:", type(exc).__name__)
+        return None
 
     def _music_download(self, query):
         """Return a ready MP3, reusing a recent successful download when possible.
@@ -18288,6 +19826,9 @@ class TalkinBot:
 
         with query_lock:
             now = time.time()
+            library_dir = MUSIC_LIBRARY_DIR
+            library_mp3 = library_dir / (cache_key + ".mp3")
+            library_meta = library_dir / (cache_key + ".json")
             if (not cache_mp3.is_file() and legacy_mp3.is_file() and legacy_meta.is_file()
                     and now - legacy_mp3.stat().st_mtime <= MUSIC_FILE_CACHE_TTL
                     and legacy_mp3.stat().st_size > 4096):
@@ -18298,43 +19839,10 @@ class TalkinBot:
                     self.log("[MUSIC] migrated recent cache into persistent DATA_DIR:", cache_key[:12])
                 except Exception as exc:
                     self.log("[MUSIC] legacy cache migration failed:", type(exc).__name__)
-            # First consult the durable, shared reference library. It is stored
-            # outside generated_music so routine cleanup cannot remove it.
-            library_dir = MUSIC_LIBRARY_DIR
-            library_mp3 = library_dir / (cache_key + ".mp3")
-            library_meta = library_dir / (cache_key + ".json")
-            if MUSIC_LIBRARY_ENABLED and library_mp3.is_file() and library_meta.is_file():
-                try:
-                    if library_mp3.stat().st_size > 4096:
-                        metadata = json.loads(library_meta.read_text(encoding="utf-8"))
-                        cached_source = str((metadata or {}).get("source") or "").casefold()
-                        if "youtube" in cached_source:
-                            request_copy = outdir / (uuid.uuid4().hex + ".mp3")
-                            shutil.copy2(library_mp3, request_copy)
-                            self.log("[MUSIC] permanent YouTube library hit:", cache_key[:12])
-                            return metadata, request_copy
-                        self.log("[MUSIC] ignoring non-YouTube permanent cache:", cached_source or "unknown")
-                except Exception as exc:
-                    self.log("[MUSIC] library read failed:", type(exc).__name__)
-
-            if cache_mp3.is_file() and cache_meta.is_file():
-                try:
-                    age = now - cache_mp3.stat().st_mtime
-                    if age <= MUSIC_FILE_CACHE_TTL and cache_mp3.stat().st_size > 4096:
-                        metadata = json.loads(cache_meta.read_text(encoding="utf-8"))
-                        if isinstance(metadata, dict):
-                            cached_source = str(metadata.get("source") or "").casefold()
-                            if "youtube" in cached_source:
-                                request_copy = outdir / (uuid.uuid4().hex + ".mp3")
-                                shutil.copy2(cache_mp3, request_copy)
-                                os.utime(cache_mp3, None)
-                                os.utime(cache_dir, None)
-                                return metadata, request_copy
-                            self.log("[MUSIC] ignoring non-YouTube cache to honor YouTube-first playback:", cached_source or "unknown")
-                except Exception as exc:
-                    self.log("[MUSIC] prepared-file cache read failed:", type(exc).__name__)
-
-            info, downloaded_path = self._music_download_uncached(query_text)
+            cached = self._music_cached_download(query_text)
+            if cached:
+                return cached
+            info, downloaded_path = self._music_download_alternative_fallback(query_text)
             downloaded_path = Path(downloaded_path)
             if downloaded_path.is_file() and downloaded_path.stat().st_size > 4096:
                 # Default: keep a permanent copy only when the provider explicitly
@@ -18388,81 +19896,183 @@ class TalkinBot:
             return info, downloaded_path
 
     def handle_youtube_test_command(self, room, query, requester):
-        """Test YouTube search/download independently without changing .sa behavior."""
+        """Compatibility wrapper: the YouTube test uses the shared direct-first player."""
         query = str(query or "").strip()
         if not query:
-            self.send_room_text(room, "❌ اكتب: تشغيل يوتيوب .aa اسم الأغنية")
+            self.send_room_text(room, "❌ اكتب: .aax اسم الأغنية")
             return True
-        last = getattr(self, "_youtube_test_last", {}).get(_norm_user(requester), 0.0)
-        remaining = 10.0 - (time.time() - float(last or 0.0))
-        if remaining > 0:
-            self.send_room_text(room, f"⏳ انتظر {int(remaining) + 1} ثانية قبل اختبار آخر.")
+        return self.handle_music_command(
+            room, ".aax " + query, requester,
+            broadcast_all=False, with_reactions=False, room_output=True,
+            live_stream=False,
+        )
+
+    def _lavalink_search_track(self, query):
+        """Resolve a YouTube track through Lavalink v4 for Talkin media delivery.
+
+        Lavalink supplies the ranked YouTube track metadata/URL. Talkin still
+        receives its normal audio message: direct YouTube media URL first, then
+        a locally downloaded MP3 if the remote URL cannot be used.
+        """
+        host = os.getenv("LAVALINK_HOST", "se-sto08.tryaltare.ai").strip().rstrip("/")
+        try:
+            port = int(os.getenv("LAVALINK_PORT", "25965"))
+        except (TypeError, ValueError):
+            raise RuntimeError("منفذ Lavalink غير صحيح")
+        password = os.getenv("LAVALINK_PASSWORD", "").strip()
+        use_ssl = os.getenv("LAVALINK_SSL", "0").strip().lower() in ("1", "true", "yes", "on")
+        prefix = os.getenv("LAVALINK_SEARCH_PREFIX", "ytsearch:").strip() or "ytsearch:"
+        query = str(query or "").strip()
+        if not host or not password:
+            raise RuntimeError("إعدادات Lavalink ناقصة: LAVALINK_HOST وLAVALINK_PASSWORD")
+        if not query:
+            raise RuntimeError("اسم الأغنية فارغ")
+        if not (1 <= port <= 65535):
+            raise RuntimeError("منفذ Lavalink غير صحيح")
+
+        # URLs are loaded directly; text searches use the configured Lavalink
+        # source prefix (ytsearch: by default).
+        identifier = query if re.match(r"^https?://", query, re.I) else prefix + query
+        scheme = "https" if use_ssl else "http"
+        endpoint = f"{scheme}://{host}:{port}/v4/loadtracks"
+        response = requests.get(
+            endpoint,
+            params={"identifier": identifier},
+            headers={"Authorization": password, "User-Agent": "TalkinChat-Lavalink/1.0"},
+            timeout=(8, 25),
+        )
+        if response.status_code in (401, 403):
+            raise RuntimeError("رفض Lavalink كلمة المرور أو صلاحية الاتصال (401/403)")
+        response.raise_for_status()
+        payload = response.json()
+        load_type = str(payload.get("loadType") or "").casefold()
+        if load_type in ("empty", "error"):
+            detail = payload.get("data") or payload.get("message") or "لا توجد نتائج من Lavalink"
+            if isinstance(detail, dict):
+                detail = detail.get("message") or detail.get("cause") or detail
+            raise RuntimeError(str(detail)[:350])
+
+        data = payload.get("data")
+        tracks = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        candidates = []
+        query_is_url = bool(re.match(r"^https?://", query, re.I))
+        query_terms = set(_normalize_music_search_text(query).split())
+        non_song_terms = {
+            "رواية", "روايات", "تلاوة", "قران", "القران", "مصحف", "ختمة",
+            "تجويد", "اذان", "محاضرة", "محاضرات", "خطبة", "درس", "دروس",
+            "شرح", "بودكاست", "كتاب صوتي", "quran", "recitation", "lecture",
+            "sermon", "audiobook", "podcast",
+        }
+        for track in tracks:
+            if not isinstance(track, dict):
+                continue
+            info = track.get("info") if isinstance(track.get("info"), dict) else {}
+            uri = str(info.get("uri") or "").strip()
+            identifier = str(info.get("identifier") or "").strip()
+            source = str(info.get("sourceName") or "").casefold()
+            if not uri and identifier and source in ("youtube", "youtube music"):
+                uri = "https://www.youtube.com/watch?v=" + identifier
+            if not uri.startswith(("https://", "http://")):
+                continue
+            try:
+                duration_ms = int(info.get("length") or 0)
+            except (TypeError, ValueError):
+                duration_ms = 0
+            if duration_ms and duration_ms > MUSIC_MAX_SECONDS * 1000:
+                continue
+            title = str(info.get("title") or query).strip()
+            author = str(info.get("author") or "Lavalink").strip()
+            title_terms = set(_normalize_music_search_text(title).split())
+            if not query_is_url and (non_song_terms & title_terms) - query_terms:
+                self.log("[LAVALINK] rejected non-song result:", title[:140])
+                continue
+            score = 100.0 if query_is_url else _music_candidate_score(query, title, author)
+            author_terms = set(_normalize_music_search_text(author).split())
+            coverage = len(query_terms & (title_terms | author_terms)) / max(1, len(query_terms))
+            candidates.append({
+                "uri": uri, "title": title, "author": author,
+                "duration_ms": duration_ms,
+                "duration": int(duration_ms / 1000) if duration_ms else 0,
+                "source": str(info.get("sourceName") or "Lavalink").strip(),
+                "match_score": score, "match_coverage": coverage,
+            })
+        if not candidates:
+            raise RuntimeError("لم يعثر Lavalink على نتيجة أغنية مناسبة؛ سيتم تجربة بحث YouTube الاحتياطي")
+        candidates.sort(key=lambda item: (item["match_score"], item["match_coverage"]), reverse=True)
+        selected = candidates[0]
+        if not query_is_url and len(query_terms) >= 2 and selected["match_score"] < 28:
+            raise RuntimeError("نتائج Lavalink لا تطابق اسم الأغنية بما يكفي؛ سيتم تجربة بحث YouTube الاحتياطي")
+        self.log("[LAVALINK] best match:", selected["title"],
+                 "score=", selected["match_score"], "coverage=", selected["match_coverage"])
+        return selected
+
+    def handle_lavalink_music_command(
+        self, room, query, requester, mode="room", broadcast_all=False,
+        with_reactions=False, room_output=True,
+    ):
+        """Resolve through Lavalink, then send the selected track through Talkin's audio-message pipeline."""
+        query = str(query or "").strip()
+        if not query:
+            self.send_room_text(room, "❌ اكتب اسم الأغنية بعد أمر التشغيل.")
             return True
-        if not hasattr(self, "_youtube_test_last"):
-            self._youtube_test_last = {}
-        self._youtube_test_last[_norm_user(requester)] = time.time()
+
+        # Lavalink is the first search provider, but missing Lavalink settings
+        # must not disable the independent YouTube/yt-dlp resolver below.
+        if not os.getenv("LAVALINK_PASSWORD", "").strip():
+            self.log("[LAVALINK] password is not configured; request will use YouTube fallback")
+
+        request_lock = getattr(self, "_lavalink_request_lock", None)
+        if request_lock is None:
+            request_lock = self._lavalink_request_lock = threading.Lock()
+        key = _norm_user(requester)
+        now = time.monotonic()
+        with request_lock:
+            last_requests = getattr(self, "_lavalink_request_last", None)
+            if not isinstance(last_requests, dict):
+                last_requests = self._lavalink_request_last = {}
+            remaining = 8.0 - (now - float(last_requests.get(key, 0.0)))
+            if remaining > 0:
+                self.send_room_text(room, f"⏳ انتظر {int(remaining) + 1} ثانية قبل طلب آخر.")
+                return True
+            last_requests[key] = now
 
         def worker():
             try:
-                if yt_dlp is None:
-                    raise RuntimeError("مكتبة yt-dlp غير مثبتة على الاستضافة")
-                public_base = _public_base_url()
-                if not public_base:
-                    raise RuntimeError("رابط الوسائط العام PUBLIC_MEDIA_URL غير مضبوط")
-                # Bypass the shared cross-source cache so this test proves a
-                # fresh YouTube resolution rather than reusing Audius/archive.
-                info, path = self._music_download_uncached(query)
-                info = dict(info or {})
-                source_url = str(info.get("source_url") or "").strip()
-                source_name = str(info.get("source") or "").casefold()
-                if "youtube" not in source_name and not re.search(r"(?:youtube\.com|youtu\.be)", source_url, re.I):
-                    raise RuntimeError("لم ينجح مصدر YouTube؛ النتيجة جاءت من مصدر احتياطي")
-                path = Path(path)
-                if not path.is_file() or path.stat().st_size <= 4096:
-                    raise RuntimeError("ملف الصوت الناتج غير مكتمل")
-                duration = int(info.get("duration") or 0)
-                media_url = public_base.rstrip("/") + "/media/" + path.name
-                self._verify_public_media_url(media_url, media_kind="audio")
-                sent = self.send_room_media(room, media_url, "audio", duration)
-                if sent is False:
-                    raise RuntimeError("Talkin رفض إرسال ملف الصوت")
-                title = str(info.get("title") or query)
-                # Keep this successful .aa track as the requester's latest song,
-                # so `مشاركة username` can send the same audio privately.
-                self.music_current[_norm_user(requester)] = {
-                    "requester": requester,
-                    "title": title,
-                    "artist": str(info.get("uploader") or info.get("channel") or "YouTube"),
-                    "url": media_url,
-                    "local_path": str(path),
-                    "query": query,
-                    "duration": duration,
-                    "source_url": source_url,
-                    "source": "YouTube",
-                    "created_at": time.time(),
-                }
-                caption = ("🎵 تم تشغيل أغنية من YouTube\n"
-                           f"👤 الطلب بواسطة: @{requester}\n"
-                           f"🎶 الأغنية: {title}\n"
-                           "▶️ اضغط زر التشغيل للاستماع مباشرة داخل الشات.\n"
-                           "🔒 رابط YouTube مخفي.\n"
-                           "📩 للمشاركة خاص: مشاركة اسم_المستخدم")
-                self.send_room_text(room, caption)
-                self.log("[MUSIC_TEST] YouTube test succeeded:", title, source_url)
+                try:
+                    track = self._lavalink_search_track(query)
+                    track_url = str(track.get("uri") or "").strip()
+                    if not track_url.startswith(("https://", "http://")):
+                        raise RuntimeError("نتيجة Lavalink لا تحتوي رابط مصدر صالحاً")
+                    self.log("[LAVALINK] selected:", track.get("title"),
+                             "score=", track.get("match_score"),
+                             "source=", track.get("source"), "room=", room)
+                except Exception as lavalink_exc:
+                    self.log("[LAVALINK] resolver fallback to YouTube:", repr(lavalink_exc))
+                    track_url = query
+                handled = self.handle_music_command(
+                    room, ".sa " + track_url, requester,
+                    broadcast_all=bool(broadcast_all),
+                    with_reactions=bool(with_reactions),
+                    room_output=bool(room_output),
+                    live_stream=(str(mode).casefold() == "live"),
+                )
+                if not handled:
+                    raise RuntimeError("تعذر تمرير نتيجة البحث إلى مشغّل Talkin")
             except Exception as exc:
-                self.log("[MUSIC_TEST] YouTube test failed:", repr(exc))
-                self.send_room_text(room, "❌ فشل اختبار YouTube: " + str(exc)[:500])
+                self.log("[LAVALINK] request failed:", repr(exc), "room=", room)
+                if room_output:
+                    self.send_room_text(room, "❌ تعذر تجهيز الأغنية بعد تجربة Lavalink وYouTube: " + str(exc)[:350])
 
-        self.send_room_text(room, "🔎 جاري البحث في YouTube وتجهيز الصوت للاختبار...")
-        threading.Thread(target=worker, name="youtube-music-test", daemon=True).start()
+        threading.Thread(target=worker, name="lavalink-music-request", daemon=True).start()
         return True
 
     def handle_music_command(self, room, text, requester, private_to="", broadcast_all=False,
                              with_reactions=True, room_output=True, live_stream=False):
         raw = str(text or "").strip()
-        if not raw.lower().startswith(".sa "):
+        command_match = re.match(r"^(?:\.sa|\.aa|\.aax)\s+(.+)$", raw, re.I | re.S)
+        if not command_match:
             return False
-        query = raw[4:].strip()
+        query = command_match.group(1).strip()
         if not query:
             self.send_room_text(room, "❌ اكتب: .sa اسم الأغنية")
             return True
@@ -18488,16 +20098,20 @@ class TalkinBot:
         def worker():
             try:
                 public_base = _public_base_url()
-                # A regular song title is already searched by the audio
-                # providers; do not add a serial Spotify API round-trip first.
+                self.log(
+                    "[MUSIC][START] request worker started",
+                    "room=", room, "requester=", _norm_user(requester),
+                    "query=", (query[:180] if not re.match(r"^https?://", query, re.I) else urlparse(query)._replace(query="", fragment="").geturl()[:180]),
+                    "live=", bool(live_stream), "broadcast_all=", bool(broadcast_all),
+                )
+                # Resolve YouTube as a direct remote stream only; alternative
+                # providers are considered only if that stream cannot be used.
                 spotify_link = bool(re.search(r"(?:open\.spotify\.com/|spotify:)", query, re.I))
                 spotify = _spotify_track_metadata(query) if spotify_link else None
                 search_query = str((spotify or {}).get("search_query") or query).strip()
                 if spotify:
                     self.log("[MUSIC] Spotify metadata resolved:", spotify.get("title"), "—", spotify.get("artist"))
 
-                fast_sources = iter(self._music_fast_sources(search_query))
-                attempted_urls = set()
                 info = None
                 path = None
                 url = ""
@@ -18521,48 +20135,105 @@ class TalkinBot:
                     else:
                         url = str(info.get("url") or "").strip()
 
+                # Always try a fresh YouTube direct stream first. The prepared
+                # MP3 cache remains available inside _music_download only after
+                # direct YouTube playback fails, so an old fallback cannot
+                # override the requested YouTube recording.
+                cached_download_info, cached_download_path = None, None
+                self.log("[MUSIC] prepared cache deferred until YouTube direct attempt fails")
+
                 if live_stream:
-                    # Same primary source policy as .sa and .تشغيل: YouTube first,
-                    # then SoundCloud/Archive. LiveKit receives the prepared local MP3.
-                    primary_error = None
-                    try:
-                        info, path = self._music_download(search_query)
-                        set_source(info, path)
-                        live_started = bool(self._play_music_in_live_room(room, str(path), duration))
+                    # A saved alternative-source MP3 is faster than resolving a new stream.
+                    if cached_download_path:
+                        set_source(cached_download_info, cached_download_path)
+                        live_started = bool(self._play_music_in_live_room(room, str(cached_download_path), duration))
                         live_status = getattr(self, "_last_live_play_status_by_room", {}).get(room, "failed")
                         live_queued = live_status == "queued"
                         if live_started or live_queued:
-                            self.log("[MUSIC] live primary pipeline source:", info.get("source"), "room=", room)
-                    except Exception as exc:
-                        primary_error = exc
-                        self.log("[MUSIC] live primary pipeline failed:", repr(exc))
+                            self.log("[MUSIC] live playback uses saved fallback file:", title, "room=", room)
+                    # Otherwise attempt YouTube as a direct stream (never a download).
+                    youtube_direct = None
+                    if not cached_download_path:
+                        try:
+                            youtube_started = time.monotonic()
+                            youtube_direct = self._music_live_source(search_query)
+                            self.log("[MUSIC] YouTube resolver elapsed:",
+                                     f"{time.monotonic() - youtube_started:.2f}s",
+                                     "result=" + ("hit" if youtube_direct else "miss"))
+                        except Exception as exc:
+                            self.log("[MUSIC] direct YouTube resolver failed:", repr(exc))
 
-                    # Preserve the original direct-stream providers as the final
-                    # fallback if the prepared track cannot be fed to LiveKit.
+                    if not cached_download_path and isinstance(youtube_direct, dict) and str(youtube_direct.get("url") or "").strip():
+                        set_source(youtube_direct, None)
+                        live_started = bool(self._play_music_in_live_room(room, url, duration))
+                        live_status = getattr(self, "_last_live_play_status_by_room", {}).get(room, "failed")
+                        live_queued = live_status == "queued"
+                        if live_started or live_queued:
+                            self.log("[MUSIC] live playback uses direct YouTube URL:", title, "room=", room)
+                            if live_queued:
+                                pending = getattr(self, "_pending_live_tracks", {}).get(room)
+                                if isinstance(pending, dict):
+                                    pending.update({
+                                        "fallback_search_query": search_query,
+                                        "fallback_source_iterator": self._music_fast_sources(
+                                            search_query, exclude_urls={url}
+                                        ),
+                                        "attempted_source_urls": {url},
+                                        "requester": requester,
+                                    })
+
+                    # If YouTube direct did not resolve/start, retain all former fallback paths.
                     if not live_started and not live_queued:
-                        for candidate in fast_sources:
-                            candidate_url = str(candidate.get("url") or "").strip()
-                            if not candidate_url or candidate_url in attempted_urls:
-                                continue
-                            attempted_urls.add(candidate_url)
-                            set_source(candidate)
+                        try:
+                            audius_source = self._audius_live_source(search_query)
+                        except Exception as exc:
+                            audius_source = None
+                            self.log("[MUSIC] Audius direct fallback failed:", repr(exc))
+                        if isinstance(audius_source, dict) and str(audius_source.get("url") or "").strip():
+                            set_source(audius_source, None)
                             live_started = bool(self._play_music_in_live_room(room, url, duration))
                             live_status = getattr(self, "_last_live_play_status_by_room", {}).get(room, "failed")
                             live_queued = live_status == "queued"
                             if live_started or live_queued:
-                                self.log("[MUSIC] live direct fallback accepted:", candidate.get("source"), "room=", room)
+                                self.log("[MUSIC] live playback uses Audius fallback:", title, "room=", room)
                                 if live_queued:
                                     pending = getattr(self, "_pending_live_tracks", {}).get(room)
                                     if isinstance(pending, dict):
-                                        pending["fallback_search_query"] = search_query
-                                        pending["fallback_source_iterator"] = fast_sources
-                                        pending["attempted_source_urls"] = set(attempted_urls)
-                                        pending["requester"] = requester
-                                break
-                            self.log("[MUSIC] live direct fallback rejected:", candidate.get("source"), room)
+                                        pending.update({
+                                            "fallback_search_query": search_query,
+                                            "fallback_source_iterator": self._music_fast_sources(
+                                                search_query, exclude_urls={url}
+                                            ),
+                                            "attempted_source_urls": {url},
+                                            "requester": requester,
+                                        })
+
+                    # Final fallback: download only from alternative providers (never YouTube).
                     if not live_started and not live_queued:
-                        detail = f": {primary_error}" if primary_error else ""
-                        raise RuntimeError("تعذر بدء تشغيل الصوت في البث من جميع المصادر" + detail)
+                        try:
+                            info, path = self._music_download(search_query)
+                            set_source(info, path)
+                            live_started = bool(self._play_music_in_live_room(room, str(path), duration))
+                            live_status = getattr(self, "_last_live_play_status_by_room", {}).get(room, "failed")
+                            live_queued = live_status == "queued"
+                            if live_started or live_queued:
+                                self.log("[MUSIC] live prepared fallback source:", info.get("source"), "room=", room)
+                                if live_queued:
+                                    pending = getattr(self, "_pending_live_tracks", {}).get(room)
+                                    if isinstance(pending, dict):
+                                        pending.update({
+                                            "fallback_search_query": search_query,
+                                            "fallback_source_iterator": self._music_fast_sources(
+                                                search_query, exclude_urls={str(path)}
+                                            ),
+                                            "attempted_source_urls": {str(path)},
+                                            "requester": requester,
+                                        })
+                        except Exception as exc:
+                            fallback_error = exc
+                            self.log("[MUSIC] live prepared fallback failed:", repr(exc))
+                    if not live_started and not live_queued:
+                        raise RuntimeError("تعذر بدء تشغيل الصوت في البث من YouTube والمصادر الاحتياطية")
                 else:
                     if broadcast_all:
                         target_rooms = [str(item).strip() for item in (self._active_rooms() or []) if str(item).strip()]
@@ -18574,36 +20245,98 @@ class TalkinBot:
                         target_rooms = [str(room or "").strip()] if str(room or "").strip() else []
                     if not target_rooms:
                         raise RuntimeError("لا توجد غرفة مستهدفة لإرسال الأغنية")
-                    if not public_base:
-                        raise RuntimeError("لا يوجد رابط عام للصوت؛ اضبط PUBLIC_MEDIA_URL مع المنفذ العام الصحيح")
-                    # Room clients may accept an external stream URL packet yet
-                    # fail to fetch/play that provider URL. Host a normalized
-                    # MP3 on our own media server for reliable room playback.
-                    downloaded_info, downloaded_path = self._music_download(search_query)
-                    info = dict(downloaded_info or {})
-                    path = Path(downloaded_path)
-                    if not path.is_file() or path.stat().st_size <= 4096:
-                        raise RuntimeError("ملف MP3 المحلي غير موجود أو غير مكتمل")
-                    set_source(info, path)
-                    self._verify_public_media_url(url, media_kind="audio")
-                    for target_room in target_rooms:
+                    self.log("[MUSIC][STAGE] publishing audio", "rooms=", len(target_rooms), "room=", room)
+
+                    # Prefer the already prepared alternative-source MP3 for repeated requests.
+                    direct_sent_rooms = []
+                    direct_failed_rooms = list(target_rooms)
+                    youtube_direct = None
+                    if cached_download_path:
+                        set_source(cached_download_info, cached_download_path)
+                        direct_failed_rooms = []
+                        for target_room in target_rooms:
+                            try:
+                                sent = self.send_room_media(target_room, url, "audio", duration)
+                                if sent is False:
+                                    raise RuntimeError("Talkin لم يقبل ملف الأغنية المحفوظ")
+                                direct_sent_rooms.append(target_room)
+                            except Exception as exc:
+                                direct_failed_rooms.append(target_room)
+                                self.log("[MUSIC] saved MP3 rejected:", target_room, repr(exc))
+                    else:
                         try:
-                            sent = self.send_room_media(target_room, url, "audio", duration)
-                            if sent is False:
-                                raise RuntimeError("Talkin لم يقبل حزمة MP3 المستضافة")
-                            published_rooms.append(target_room)
+                            youtube_started = time.monotonic()
+                            youtube_direct = self._music_live_source(search_query)
+                            self.log("[MUSIC] YouTube resolver elapsed:",
+                                     f"{time.monotonic() - youtube_started:.2f}s",
+                                     "result=" + ("hit" if youtube_direct else "miss"))
                         except Exception as exc:
-                            self.log("[MUSIC] hosted MP3 rejected:", target_room, repr(exc))
-                    if not published_rooms:
-                        raise RuntimeError("تعذر إرسال MP3 المستضاف إلى أي غرفة متصلة")
-                    music_published = True
+                            self.log("[MUSIC] direct YouTube resolver failed:", repr(exc))
+
+                    if not cached_download_path and isinstance(youtube_direct, dict) and str(youtube_direct.get("url") or "").strip():
+                        set_source(youtube_direct, None)
+                        direct_failed_rooms = []
+                        for target_room in target_rooms:
+                            try:
+                                sent = self.send_room_media(target_room, url, "audio", duration)
+                                if sent is False:
+                                    raise RuntimeError("Talkin رفض رابط YouTube المباشر")
+                                direct_sent_rooms.append(target_room)
+                            except Exception as exc:
+                                direct_failed_rooms.append(target_room)
+                                self.log("[MUSIC] direct YouTube URL rejected:", target_room, repr(exc))
+                        if direct_sent_rooms:
+                            self.log("[MUSIC] direct YouTube audio URL sent:", title, "rooms=", len(direct_sent_rooms))
+                        published_rooms.extend(direct_sent_rooms)
+                        music_published = bool(published_rooms)
+
+                    if cached_download_path:
+                        if direct_sent_rooms:
+                            self.log("[MUSIC] saved fallback MP3 sent:", title, "rooms=", len(direct_sent_rooms))
+                        published_rooms.extend(direct_sent_rooms)
+                        music_published = bool(published_rooms)
+
+                    # Standard voice-message commands (.sa / .تشغيل) do not
+                    # use Audius. Their fallback downloads the same YouTube song
+                    # to a local MP3, then publishes that file to Talkin. Audius
+                    # remains reserved for the separate `بث` live-stream path.
+
+                    # Download YouTube first, then alternative providers, for rooms still not served.
+                    if direct_failed_rooms:
+                        fallback_error = None
+                        try:
+                            fallback_info, fallback_path = self._music_download(search_query)
+                            fallback_path = Path(fallback_path)
+                            if not fallback_path.is_file() or fallback_path.stat().st_size <= 4096:
+                                raise RuntimeError("ملف MP3 الاحتياطي غير موجود أو غير مكتمل")
+                            set_source(fallback_info, fallback_path)
+                            fallback_url = url
+                            self._verify_public_media_url(fallback_url, media_kind="audio")
+                            for target_room in direct_failed_rooms:
+                                try:
+                                    sent = self.send_room_media(target_room, fallback_url, "audio", duration)
+                                    if sent is False:
+                                        raise RuntimeError("Talkin لم يقبل ملف MP3 الاحتياطي")
+                                    published_rooms.append(target_room)
+                                except Exception as exc:
+                                    self.log("[MUSIC] fallback MP3 rejected:", target_room, repr(exc))
+                            music_published = bool(published_rooms)
+                        except Exception as exc:
+                            fallback_error = exc
+                            self.log("[MUSIC] fallback sources failed:", repr(exc))
+                        if not published_rooms:
+                            raise RuntimeError("فشل رابط YouTube المباشر وتنزيل YouTube وجميع المصادر الاحتياطية") from fallback_error
 
                 self.music_current[_norm_user(requester)] = {
                     "requester": requester, "title": title, "artist": artist,
                     "url": url,
                     "local_path": str(path) if path is not None and Path(path).is_file() else "",
                     "query": search_query,
-                    "duration": duration, "created_at": time.time(),
+                    "duration": duration,
+                    "source_url": str((info or {}).get("source_url") or ""),
+                    "source": str((info or {}).get("source") or artist or "Music"),
+                    "direct_stream": bool((info or {}).get("direct_stream")),
+                    "created_at": time.time(),
                 }
                 if with_reactions:
                     music_code = uuid.uuid4().hex[:4]
@@ -18646,9 +20379,18 @@ class TalkinBot:
                         except Exception as exc:
                             self.log("[MUSIC] room caption send failed:", target_room, repr(exc))
                 if music_published:
+                    self.log(
+                        "[MUSIC][SUCCESS] playback request accepted",
+                        "title=", title[:160], "source=", (info or {}).get("source", artist),
+                        "rooms=", len(published_rooms), "live=", bool(live_stream),
+                    )
                     _record_media_publication("music", title, requester, room)
             except Exception as exc:
-                self.log("[MUSIC] request failed:", repr(exc), "room=", room)
+                self._log_music_exception(
+                    "playback_request_failed", exc,
+                    room=room, requester=_norm_user(requester), query=search_query if "search_query" in locals() else query,
+                    live=bool(live_stream),
+                )
                 if room_output:
                     failure_detail = str(exc).casefold()
                     message = "❌ تعذر جلب الأغنية."
@@ -18666,12 +20408,75 @@ class TalkinBot:
         ).start()
         return True
 
+    def _prepare_private_audio_from_url(self, source_url, title="song"):
+        """Materialize a playable URL as a small MP3 for the official DM upload.
+
+        Room playback may keep only a short-lived stream URL.  The private
+        Talkin upload endpoint needs an actual file, so use this conservative
+        fallback before reporting failure.  It is intentionally limited to
+        HTTP(S) URLs already selected by the music pipeline and does not alter
+        the normal yt-dlp/provider download path.
+        """
+        source_url = str(source_url or "").strip()
+        if not source_url.startswith(("http://", "https://")):
+            raise RuntimeError("رابط الصوت المباشر غير صالح")
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("ffmpeg غير متوفر لتحويل ملف الصوت")
+        output_dir = BASE_DIR / "generated_music"
+        output_dir.mkdir(parents=True, exist_ok=True)
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", str(title or "song"))[:50].strip("._") or "song"
+        source_path = output_dir / f"private_source_{uuid.uuid4().hex}.download"
+        output_path = output_dir / f"private_{stem}_{uuid.uuid4().hex}.mp3"
+        try:
+            total = 0
+            with _http_session().get(
+                source_url,
+                headers={"User-Agent": "Talkinchat/5.8.3", "Accept": "audio/*,*/*;q=0.5"},
+                stream=True,
+                timeout=(10, 45),
+            ) as response:
+                response.raise_for_status()
+                declared = int(response.headers.get("content-length") or 0)
+                if declared > MUSIC_MAX_BYTES:
+                    raise RuntimeError("ملف الصوت المباشر أكبر من الحد المسموح")
+                with source_path.open("wb") as output:
+                    for chunk in response.iter_content(chunk_size=256 * 1024):
+                        if not chunk:
+                            continue
+                        total += len(chunk)
+                        if total > MUSIC_MAX_BYTES:
+                            raise RuntimeError("ملف الصوت المباشر أكبر من الحد المسموح")
+                        output.write(chunk)
+            if total <= 4096:
+                raise RuntimeError("رابط الصوت أعاد ملفاً فارغاً أو غير مكتمل")
+            process = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(source_path),
+                 "-vn", "-ac", "2", "-ar", "44100", "-codec:a", "libmp3lame",
+                 "-b:a", "128k", "-map_metadata", "-1", str(output_path)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=120,
+            )
+            if process.returncode != 0 or not output_path.is_file() or output_path.stat().st_size <= 4096:
+                detail = (process.stderr or "").strip()[-240:]
+                raise RuntimeError("تعذر تحويل رابط الصوت إلى MP3" + (f": {detail}" if detail else ""))
+            return output_path
+        finally:
+            try:
+                source_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
     def share_last_music(self, sender: str, target: str, room: str = ""):
         """Share the requester's last prepared track as text plus a real MP3 file."""
         sender = str(sender or "").strip().lstrip("@")
         target = str(target or "").strip().lstrip("@")
         info = self.music_current.get(_norm_user(sender), {})
         if not isinstance(info, dict) or not target:
+            self.log(
+                "[MUSIC][SHARE][ERROR] unavailable share request",
+                "sender=", _norm_user(sender), "target=", _norm_user(target),
+                "has_track=", isinstance(info, dict),
+            )
             self.send_room_text(room, "⚠️ لا توجد أغنية شغّلها المستخدم بعد لمشاركتها.") if room else self.send_private_text(sender, "⚠️ لا توجد أغنية شغّلتها بعد لمشاركتها.")
             return True
 
@@ -18682,12 +20487,85 @@ class TalkinBot:
         local_path_text = str(info.get("local_path") or "").strip()
         local_path = Path(local_path_text).expanduser() if local_path_text else None
         public_base = _public_base_url()
-        native_local = bool(local_path is not None and local_path.is_file() and local_path.stat().st_size > 4096)
+        native_local = False
+        local_file_size = 0
+        try:
+            if local_path is not None and local_path.is_file():
+                local_file_size = int(local_path.stat().st_size)
+                native_local = local_file_size > 4096
+        except Exception as exc:
+            self._log_music_exception(
+                "share_local_file_check", exc, sender=sender, target=target,
+                filename=(local_path.name if local_path else ""),
+            )
+        self.log(
+            "[MUSIC][SHARE] started", "sender=", _norm_user(sender),
+            "target=", _norm_user(target), "title=", title[:140],
+            "local_file=", bool(native_local),
+            "file_bytes=", local_file_size,
+            "public_base=", bool(public_base),
+        )
 
-        # Prefer the exact prepared MP3 played in the room; rebuild its short
-        # hosted URL rather than sharing a provider URL that may expire.
-        if native_local and public_base:
-            media_url = public_base.rstrip("/") + "/media/" + local_path.name
+        # Private sharing is a file-transfer operation. If room playback used
+        # a temporary YouTube stream URL, prepare a real MP3 now (YouTube first,
+        # then the configured alternative providers) before sending the DM.
+        try:
+            if not native_local:
+                share_query = str(info.get("query") or info.get("source_url") or title).strip()
+                if not share_query:
+                    raise RuntimeError("لا يوجد اسم أو رابط لإعادة تجهيز ملف الأغنية")
+                self.log("[MUSIC][SHARE] preparing local MP3 for private attachment", "query=", share_query[:140])
+                try:
+                    prepared_info, prepared_path = self._music_download(share_query)
+                except Exception as download_error:
+                    # Playback providers can return a valid short-lived direct
+                    # stream while search/download is temporarily unavailable.
+                    # Materialize that stream instead of sending its expiring
+                    # URL as a private attachment.
+                    direct_url = str(info.get("url") or "").strip()
+                    if not direct_url.startswith(("http://", "https://")):
+                        raise download_error
+                    self.log("[MUSIC][SHARE] normal download failed; materializing direct stream")
+                    prepared_path = self._prepare_private_audio_from_url(direct_url, title)
+                    prepared_info = dict(info)
+                prepared_path = Path(prepared_path)
+                if not prepared_path.is_file() or prepared_path.stat().st_size <= 4096:
+                    direct_url = str(info.get("url") or "").strip()
+                    if not direct_url.startswith(("http://", "https://")):
+                        raise RuntimeError("لم يتم تجهيز ملف MP3 صالح للمشاركة")
+                    self.log("[MUSIC][SHARE] prepared path invalid; materializing direct stream")
+                    prepared_path = self._prepare_private_audio_from_url(direct_url, title)
+                local_path = prepared_path
+                native_local = True
+                local_file_size = int(prepared_path.stat().st_size)
+                info.update({
+                    "local_path": str(prepared_path),
+                    "duration": int((prepared_info or {}).get("duration") or duration),
+                    "title": str((prepared_info or {}).get("title") or title),
+                    "artist": str((prepared_info or {}).get("uploader") or (prepared_info or {}).get("source") or artist),
+                    "source": str((prepared_info or {}).get("source") or info.get("source") or "Music"),
+                })
+                duration = int(info.get("duration") or 0)
+                title = str(info.get("title") or title)
+                artist = str(info.get("artist") or artist)
+                self.music_current[_norm_user(sender)] = info
+                # send_private_media uploads local_path through Talkin's official
+                # upload endpoint; the public media server is not needed here.
+                media_url = str(prepared_path)
+            elif native_local and public_base:
+                media_url = public_base.rstrip("/") + "/media/" + local_path.name
+        except Exception as exc:
+            self._log_music_exception(
+                "private_share_prepare_failed", exc,
+                sender=_norm_user(sender), target=_norm_user(target), title=title,
+            )
+            reason = str(exc).strip().replace("\n", " ")[:300] or "سبب غير معروف"
+            notice = f"⚠️ تعذر تجهيز ملف الأغنية لمشاركته مع @{target}.\n🧾 السبب: {reason}"
+            if room:
+                self.send_room_text(room, notice)
+            else:
+                self.send_private_text(sender, notice)
+            return True
 
         def verify_audio(url):
             self._verify_public_media_url(url, "audio")
@@ -18696,16 +20574,22 @@ class TalkinBot:
         try:
             if not media_url:
                 raise RuntimeError("لا يوجد رابط أو ملف صوت محفوظ للأغنية")
+            self.log(
+                "[MUSIC][SHARE] verifying source", "local=", native_local,
+                "url_present=", bool(media_url), "duration=", duration,
+            )
             try:
                 if not native_local:
                     verify_audio(media_url)
+                    self.log("[MUSIC][SHARE] source verification passed")
             except Exception as first_error:
                 # If the old hosted file expired/was cleaned, recreate it from
                 # the stored search query and publish a fresh MP3.
                 recovery_query = str(info.get("query") or title).strip()
                 if not recovery_query or not public_base:
                     raise first_error
-                fresh_info, fresh_path = self._music_download(recovery_query)
+                self.log("[MUSIC][SHARE] rebuilding missing/expired audio file")
+                fresh_info, fresh_path = self._music_download_alternative_fallback(recovery_query)
                 fresh_path = Path(fresh_path)
                 if not fresh_path.is_file() or fresh_path.stat().st_size <= 4096:
                     raise RuntimeError("تعذر إعادة تجهيز ملف الأغنية للمشاركة")
@@ -18723,6 +20607,8 @@ class TalkinBot:
                 title = str(info.get("title") or title)
                 artist = str(info.get("artist") or artist)
                 self.music_current[_norm_user(sender)] = info
+                local_file_size = int(fresh_path.stat().st_size)
+                self.log("[MUSIC][SHARE] replacement file ready", "source=", (fresh_info or {}).get("source", "unknown"), "bytes=", local_file_size)
 
             filename = re.sub(r'[\\/:*?"<>|]+', "_", title).strip(" ._")[:90] or "song"
             if not Path(filename).suffix:
@@ -18736,6 +20622,7 @@ class TalkinBot:
             # recipient, and vice versa.
             text_error = None
             try:
+                self.log("[MUSIC][SHARE] sending private text", "target=", _norm_user(target))
                 text_sent = self.send_private_text(target, share_text)
                 if text_sent is False:
                     text_error = RuntimeError("تعذر إرسال رسالة المشاركة النصية")
@@ -18747,6 +20634,12 @@ class TalkinBot:
             time.sleep(0.60)
             media_error = None
             try:
+                self.log(
+                    "[MUSIC][SHARE] sending private audio attachment",
+                    "target=", _norm_user(target), "filename=", filename,
+                    "local_upload=", bool(native_local),
+                    "file_bytes=", local_file_size,
+                )
                 media_sent = self.send_private_media(
                     target, media_url, "audio", duration, filename=filename,
                     local_path=local_path if native_local else None,
@@ -18761,10 +20654,11 @@ class TalkinBot:
             if media_error:
                 raise media_error
         except Exception as exc:
-            self.log(
-                "[MUSIC] private share failed:",
-                "sender=", _norm_user(sender), "target=", _norm_user(target),
-                "error=", repr(exc),
+            self._log_music_exception(
+                "private_share_failed", exc,
+                sender=_norm_user(sender), target=_norm_user(target),
+                title=title, filename=(filename if "filename" in locals() else ""),
+                local_file=bool(native_local),
             )
             reason = str(exc).strip().replace("\n", " ")[:300] or "سبب غير معروف"
             notice = f"⚠️ تعذر إكمال مشاركة الأغنية مع @{target}.\n🧾 سبب الفشل: {reason}"
@@ -18779,7 +20673,7 @@ class TalkinBot:
             self.send_room_text(room, confirmation)
         else:
             self.send_private_text(sender, confirmation)
-        self.log("[MUSIC] private text + audio attachment sent:", _norm_user(sender), "->", _norm_user(target), "file=", filename)
+        self.log("[MUSIC][SHARE] private text + audio attachment confirmed:", _norm_user(sender), "->", _norm_user(target), "file=", filename)
         return True
 
     def share_personal_design_private(self, sender: str, target: str, design_kind: str, room: str = ""):
@@ -18886,22 +20780,78 @@ class TalkinBot:
             room, sender, page_texts, "en" if english else "ar"
         )
 
-    def _verify_public_media_url(self, url: str, media_kind: str = "image"):
+    def _local_media_target_from_url(self, url: str):
+        """Resolve URLs served by this bot to a safe local file, avoiding loopback HTTP."""
         try:
-            r=requests.get(url,headers={"Range":"bytes=0-4095","User-Agent":"TalkinBot/22"},timeout=15,stream=True)
-            ctype=(r.headers.get("Content-Type") or "").lower()
-            if r.status_code not in (200,206):
-                raise RuntimeError(f"الرابط العام أعاد HTTP {r.status_code}")
-            if media_kind=="image" and not ctype.startswith("image/"):
+            parsed = urlparse(str(url or ""))
+            base = urlparse(_public_base_url())
+            if not parsed.netloc or not base.netloc or parsed.netloc.casefold() != base.netloc.casefold():
+                return None
+            path = unquote(parsed.path or "")
+            prefix = (base.path or "").rstrip("/")
+            if prefix and path.startswith(prefix + "/"):
+                path = path[len(prefix):]
+            routes = (
+                ("/media/", BASE_DIR / "generated_music"),
+                ("/publish/", BASE_DIR / "generated_publish"),
+                ("/lookalikes/", LOOKALIKE_DIR),
+                ("/gifts/", GENERATED_GIFTS_DIR),
+                ("/billion/", BASE_DIR / "generated_billion"),
+                ("/games/", BASE_DIR / "generated_games"),
+                ("/welcomes/", BASE_DIR / "generated_welcomes"),
+                ("/assets/", ASSETS_DIR),
+                ("/cricket-media/", DATA_DIR / "cricket_media"),
+            )
+            for route, root_path in routes:
+                if path.startswith(route):
+                    root = root_path.resolve()
+                    target = (root_path / path[len(route):].lstrip("/")).resolve()
+                    if root in target.parents and target.is_file():
+                        return target
+            return None
+        except Exception:
+            return None
+
+    def _verify_public_media_url(self, url: str, media_kind: str = "image"):
+        # Files generated by this process are already local and served by the
+        # built-in media server. Validate the real file directly instead of
+        # making a slow HTTP round trip back through the public hostname.
+        local_target = self._local_media_target_from_url(url)
+        if local_target is not None:
+            size = local_target.stat().st_size
+            if size <= 0:
+                raise RuntimeError("ملف الوسائط المحلي فارغ")
+            guessed, _ = mimetypes.guess_type(str(local_target))
+            ctype = (guessed or "application/octet-stream").lower()
+            if media_kind == "image" and not ctype.startswith("image/"):
+                raise RuntimeError(f"نوع الصورة غير صحيح: {ctype}")
+            if media_kind == "video" and not (ctype.startswith("video/") or ctype == "application/octet-stream"):
+                raise RuntimeError(f"نوع الفيديو غير صحيح: {ctype}")
+            if media_kind == "audio" and not (ctype.startswith("audio/") or ctype == "application/octet-stream"):
+                raise RuntimeError(f"نوع الصوت غير صحيح: {ctype}")
+            return True
+        response = None
+        try:
+            response = _http_session().get(
+                url, headers={"Range": "bytes=0-4095", "User-Agent": "TalkinBot/22"},
+                timeout=(2.5, 4.0), stream=True,
+            )
+            ctype = (response.headers.get("Content-Type") or "").lower()
+            if response.status_code not in (200, 206):
+                raise RuntimeError(f"الرابط العام أعاد HTTP {response.status_code}")
+            if media_kind == "image" and not ctype.startswith("image/"):
                 raise RuntimeError(f"نوع الصورة غير صحيح: {ctype or 'unknown'}")
-            if media_kind=="video" and not (ctype.startswith("video/") or "octet-stream" in ctype):
+            if media_kind == "video" and not (ctype.startswith("video/") or "octet-stream" in ctype):
                 raise RuntimeError(f"نوع الفيديو غير صحيح: {ctype or 'unknown'}")
-            if media_kind=="audio" and not (ctype.startswith("audio/") or "octet-stream" in ctype):
+            if media_kind == "audio" and not (ctype.startswith("audio/") or "octet-stream" in ctype):
                 raise RuntimeError(f"نوع الصوت غير صحيح: {ctype or 'unknown'}")
             return True
         except Exception as exc:
-            self.log("[MEDIA] public URL check failed:",repr(exc))
+            self.log("[MEDIA] public URL check failed:", repr(exc))
             raise RuntimeError(f"الرابط العام للوسائط غير قابل للوصول: {exc}") from exc
+        finally:
+            if response is not None:
+                response.close()
 
     def _set_profile_status(self, status: str):
         """Update the bot profile status and restore it after a timed gift status.
@@ -21056,7 +23006,9 @@ class TalkinBot:
             font_path = next((fp for fp in font_candidates if fp.is_file()), None)
             font_size = max(18, int(width * 0.052))
             font = ImageFont.truetype(str(font_path), font_size) if font_path else ImageFont.load_default()
-            name = str(username or "").strip().lstrip("@")[:32]
+            # Match billion/name-check rendering: apply the approved display-name
+            # spelling before drawing and let the shared helper fit decorated names.
+            name = _display_name_for_image(str(username or "").strip().lstrip("@"))
             label = f"الفائز: @{name}"
 
             if item == "royal_dragon":
@@ -21104,13 +23056,11 @@ class TalkinBot:
 
             draw = ImageDraw.Draw(card)
             available = max(80, text_right - text_left)
-            # Reduce font size when the master username is long.
-            while font_size > 14 and draw.textbbox((0, 0), label, font=font)[2] > available:
-                font_size -= 2
-                font = ImageFont.truetype(str(font_path), font_size) if font_path else ImageFont.load_default()
-            text_y = y1 + ((y2 - y1) - font_size) // 2
-            draw.text((text_left, text_y), label, fill=(255, 239, 190, 255),
-                      font=font, stroke_width=1, stroke_fill=(30, 20, 5, 220))
+            text_center = ((text_left + text_right) / 2, (y1 + y2) / 2)
+            _draw_name_centered(
+                draw, text_center, label, font_size, (255, 239, 190, 255), available,
+                apply_correction=False, force_ltr=False,
+            )
 
             out = BASE_DIR / "generated_publish" / f"royal_winner_{item}_{uuid.uuid4().hex}.jpg"
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -21121,34 +23071,104 @@ class TalkinBot:
             return None
 
     def _royal_hunt_event_worker(self):
-        while not self.stop_event.wait(360.0):
+        """Announce royal rounds every two minutes and keep each round open for its full duration."""
+        while not self.stop_event.wait(1.0):
+            now = time.time()
+            opening_event_id = None
+            with self._royal_hunt_lock:
+                event = getattr(self, "_royal_hunt_event", None)
+                if isinstance(event, dict):
+                    if now >= float(event.get("ends_at", 0) or 0):
+                        if self._royal_hunt_event is event:
+                            self._royal_hunt_event = None
+                            self._royal_hunt_next_due = max(
+                                now, float(event.get("next_announcement_at", now) or now)
+                            )
+                        continue
+                    if (now >= float(event.get("appears_at", 0) or 0)
+                            and not event.get("announced") and not event.get("opening_pending")):
+                        opening_event_id = event.get("id")
+                        event["opening_pending"] = True
+                    else:
+                        continue
+            if opening_event_id is not None:
+                self._open_royal_hunt_silently(opening_event_id)
+                continue
+            with self._royal_hunt_lock:
+                next_due = float(getattr(
+                    self, "_royal_hunt_next_due", now + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
+                ) or 0)
+                if now < next_due:
+                    continue
+                next_kind = getattr(self, "_royal_hunt_next_kind", "royal_diamond")
+                paused = getattr(self, "_royal_hunt_paused_kinds", set())
+                if next_kind in paused:
+                    alternate = "royal_dragon" if next_kind == "royal_diamond" else "royal_diamond"
+                    if alternate in paused:
+                        self._royal_hunt_next_due = float("inf")
+                        continue
+                    self._royal_hunt_next_kind = alternate
+                self._royal_hunt_next_due = float("inf")
             try:
                 self._start_royal_hunt_event()
             except Exception as exc:
                 self.log("[ROYAL-HUNT] scheduler failed:", repr(exc))
+                with self._royal_hunt_lock:
+                    self._royal_hunt_next_due = time.time() + 10.0
+
+    def _open_royal_hunt_silently(self, event_id):
+        """Make the announced target catchable after the delay without another message."""
+        with self._royal_hunt_lock:
+            event = getattr(self, "_royal_hunt_event", None)
+            if (not isinstance(event, dict) or event.get("id") != event_id or event.get("winner")
+                    or time.time() >= float(event.get("ends_at", 0) or 0)):
+                return
+            event["announced"] = True
+            event.pop("opening_pending", None)
+            event["appearance_complete_at"] = time.monotonic()
+        self.log("[ROYAL-HUNT] target appeared silently", event_id)
 
     def _start_royal_hunt_event(self, item=None, announce=True):
         now = time.time()
         with self._royal_hunt_lock:
             item = item or getattr(self, "_royal_hunt_next_kind", "royal_diamond")
             item = "royal_dragon" if item == "royal_dragon" else "royal_diamond"
+            current = getattr(self, "_royal_hunt_event", None)
+            if isinstance(current, dict) and now < float(current.get("ends_at", 0) or 0):
+                self.log("[ROYAL-HUNT] start skipped; a round is already active", current.get("id"))
+                return None
             self._royal_hunt_next_kind = "royal_dragon" if item == "royal_diamond" else "royal_diamond"
             self._royal_hunt_round_seq += 1
             self._royal_hunt_event = {
                 "id": self._royal_hunt_round_seq, "kind": item,
-                "ends_at": now + 180.0, "winner": "", "announced": False,
+                "multi_winner": item in getattr(self, "_royal_hunt_open_kinds", set()),
+                "announcement_at": now,
+                "appears_at": now + ROYAL_HUNT_APPEARANCE_DELAY_SECONDS,
+                "ends_at": now + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS,
+                "next_announcement_at": now + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS,
+                "winner": "", "announced": False, "caught_slots": set(), "rooms": [],
             }
             event = dict(self._royal_hunt_event)
         if not announce:
             return event
-        rooms = sorted({str(r).strip() for r in (self._active_rooms() or []) if str(r).strip()}, key=str.casefold)
+        rooms = sorted(
+            {str(r).strip() for r in (self._active_rooms() or []) if str(r).strip()
+             and not _game_results_disabled_for_room(r)},
+            key=str.casefold,
+        )
         opening_barrier = threading.Barrier(len(rooms)) if rooms else None
+        if item == "royal_dragon":
+            announcement_text = "🏹 الجولة الملكية: سهم التنين 🐉\nبدأ الإعلان! بعد ظهور الهدف أرسل «سهم»؛ أول من يكتب الأمر الصحيح يصطاد التنين الملكي."
+        else:
+            announcement_text = "💎 الجولة الملكية: صيد الألماسة\nبدأ الإعلان! بعد ظهور الهدف أرسل «الماسه»؛ أول من يكتب الأمر الصحيح يصطاد الألماسة الملكية."
+
+        announced_rooms = []
+        announced_rooms_lock = threading.Lock()
+
         def announce_room(target):
-            if item == "royal_dragon":
-                text = "🏹 الجولة الملكية: سهم التنين 🐉\nظهر التنين الملكي! الجولة مفتوحة 3 دقائق.\nأرسل «سهم» فقط للمشاركة والفوز بـ 2 مليار نقطة."
-            else:
-                text = "💎 الجولة الملكية: صيد الألماسة\nظهرت الألماسة الملكية! الجولة مفتوحة 3 دقائق.\nأرسل «الماسه» فقط للمشاركة والفوز بـ 4 مليارات نقطة."
-            # Text-only round announcement; winner cards are sent only after a win.
+            # Bypass the generic per-room announcement suppression. That gate can
+            # drop a royal notice after another game's recent notice, while the
+            # old code still marked the room eligible for this hunt.
             try:
                 if opening_barrier is not None:
                     opening_barrier.wait(timeout=10.0)
@@ -21160,27 +23180,63 @@ class TalkinBot:
                         or current.get("winner")
                         or current.get("opening_cancelled")
                     ):
-                        return
-                self._send_game_open_announcement(target, text)
-            except Exception as exc: self.log("[ROYAL-HUNT] announce failed:", target, repr(exc))
+                        return False
+
+                delivered = False
+                last_error = None
+                for attempt in range(2):
+                    try:
+                        delivered = self.send_room_text(target, announcement_text) is not False
+                        if delivered:
+                            break
+                    except Exception as exc:
+                        last_error = exc
+                    if attempt == 0:
+                        time.sleep(0.08)
+                if delivered:
+                    with announced_rooms_lock:
+                        announced_rooms.append(target)
+                    return True
+                self.log("[ROYAL-HUNT] announce failed:", target, repr(last_error or "send returned False"))
+                return False
+            except Exception as exc:
+                self.log("[ROYAL-HUNT] announce failed:", target, repr(exc))
+                return False
+
         if rooms:
-            # Launch one send per room concurrently. This minimizes room-to-room
-            # skew and keeps every room's opening notice ahead of any winner result.
+            # Start all room sends together to minimize room-to-room skew.
             with ThreadPoolExecutor(max_workers=max(1, len(rooms)), thread_name_prefix="royal-open") as pool:
                 list(pool.map(announce_room, rooms))
+
+        # Only rooms whose opening packet was accepted by the local transport
+        # are eligible to claim this round.
+        announced_rooms = sorted(set(announced_rooms), key=str.casefold)
         with self._royal_hunt_lock:
             current = self._royal_hunt_event
             if isinstance(current, dict) and current.get("id") == event.get("id"):
-                current["announced"] = True
-                current["opening_complete_at"] = time.monotonic()
-        self.log("[ROYAL-HUNT] round announcement barrier released", event.get("id"), "rooms=", len(rooms))
+                current["rooms"] = list(announced_rooms)
+                # Start the full round window only after all opening sends finish.
+                round_opened_at = time.time()
+                current["appears_at"] = round_opened_at + ROYAL_HUNT_APPEARANCE_DELAY_SECONDS
+                current["ends_at"] = round_opened_at + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
+                current["next_announcement_at"] = current["ends_at"]
+                current["preannouncement_complete_at"] = time.monotonic()
+        self.log(
+            "[ROYAL-HUNT] round announcement barrier released",
+            event.get("id"), "rooms=", len(announced_rooms), "/", len(rooms)
+        )
         return event
-    def _royal_hunt_command(self, room, sender, raw):
+    def _royal_hunt_command(self, room, sender, raw, user_id=""):
         text = " ".join(str(raw or "").strip().casefold().replace("أ", "ا").replace("إ", "ا").split()).replace("ة", "ه")
         if text in {"صيدي", "صيدى", "my hunt"}:
             inv = self._royal_hunt.inventory(sender, sender)
             animals = inv.get("animals", {}) if isinstance(inv.get("animals"), dict) else {}
-            shown = ", ".join(f"{k} ×{v}" for k,v in animals.items()) if animals else "لا يوجد"
+            animal_labels = {
+                "copper_dragon": "تنين نحاسي", "iron_dragon": "تنين حديدي",
+                "dragon_scale": "حرشفة تنين", "crystal_shard": "قطعة كريستال",
+                "quartz_stone": "حجر كوارتز", "shiny_pebble": "حصاة لامعة",
+            }
+            shown = ", ".join(f"{animal_labels.get(k, k)} ×{v}" for k,v in animals.items()) if animals else "لا يوجد"
             self.send_room_text(room, f"🏹 صيد @{str(sender).lstrip('@')}\n🐉 تنانين ملكية: {int(inv.get('dragon', 0) or 0)}\n💎 ألماسات ملكية: {int(inv.get('diamond', 0) or 0)}\n🐾 الحيوانات: {shown}")
             return True
         if text in {"ماستي", "ماسهتي", "my royal diamond"}:
@@ -21239,85 +23295,197 @@ class TalkinBot:
                 self.send_room_text(room, f"✅ تم بيع {result['sold']} من {item_name} مقابل +{_fmt_points(result['value'])} نقطة.")
             return True
         if text in {"سهم", "arrow", "صيد التنين الملكي", "صيد تنين ملكي", "سهم ملكي", "سهم التنين الملكي", "royal dragon hunt", "hunt royal dragon"}:
-            # Arrow is reserved for the royal dragon; Shot remains the ordinary hunt.
+            # The first player claims the royal arrow prize. Later players in
+            # this same active round are redirected into the ordinary animal hunt.
             return self._royal_hunt_claim(room, sender, "royal_dragon")
         if text in {"الماسه", "diamond", "صيد الماسه", "صيد الماس", "الماس الملكي", "royal diamond hunt", "hunt royal diamond"}:
-            return self._royal_hunt_claim(room, sender, "royal_diamond")
+            # The first player claims the rare royal diamond. Later players in
+            # this same active round play the existing ordinary diamond-mining game.
+            return self._royal_hunt_claim(room, sender, "royal_diamond", user_id=user_id)
         return False
 
-    def _royal_hunt_claim(self, room, sender, item):
+    def _royal_hunt_claim(self, room, sender, item, user_id=""):
         now = time.time()
+        bypass_cooldown = _is_primary_master(sender)
+        catch_item = None
+        event_id = None
+        multi_winner = False
+        delegate_to_mining = False
+        delegate_to_animals = False
         with self._royal_hunt_lock:
+            cooldowns = getattr(self, "_royal_hunt_command_cooldowns", None)
+            if not isinstance(cooldowns, dict):
+                cooldowns = self._royal_hunt_command_cooldowns = {}
+            cooldown_key = (_norm_user(sender), item)
+            remaining = float(cooldowns.get(cooldown_key, 0) or 0) - now
             event = self._royal_hunt_event
-            if not isinstance(event, dict) or now >= float(event.get("ends_at", 0) or 0):
-                target = "التنين الملكي" if item == "royal_dragon" else "الألماسة الملكية"
-                self.send_room_text(room, f"❌ لم تعثر على {target}؛ لا توجد جولة معلنة الآن.")
-                return True
-            if not event.get("announced", True):
-                self.send_room_text(room, "⏳ يجري نشر إعلان الجولة في جميع الغرف؛ أعد المحاولة بعد لحظة.")
-                return True
-            field = "dragon" if item == "royal_dragon" else "diamond"
-            if event.get("kind") != item:
-                current = "التنين الملكي" if event.get("kind") == "royal_dragon" else "الألماسة الملكية"
-                target = "التنين الملكي" if item == "royal_dragon" else "الألماسة الملكية"
-                self.send_room_text(room, f"❌ لم تعثر على {target}؛ الجولة الحالية مخصصة لـ {current}.")
-                return True
-            if event.get("winner"):
-                target = "التنين الملكي" if item == "royal_dragon" else "الألماسة الملكية"
-                self.send_room_text(room, f"🏹 رميت {'سهمًا' if item == 'royal_dragon' else 'الماسة'} ولم تعثر على {target}." )
-                return True
-            event_id = event.get("id")
-            event["winner"] = str(sender)
+            active = isinstance(event, dict) and now < float(event.get("ends_at", 0) or 0)
+            if not active:
+                if not bypass_cooldown and remaining > 0:
+                    seconds = max(1, int(remaining + 0.999))
+                    if self._effective_room_language(room) == "en":
+                        message = f"⏳ One-minute cooldown for this command. Try again in {seconds} seconds."
+                    else:
+                        command_name = "سهم" if item == "royal_dragon" else "الماسه"
+                        message = f"⏳ تبريد دقيقة واحدة لهذا الأمر؛ أعد «{command_name}» بعد {seconds} ثانية."
+                    self.send_room_text(room, message)
+                    return True
+                if not bypass_cooldown:
+                    cooldowns[cooldown_key] = now + ROYAL_HUNT_COOLDOWN_SECONDS
+                if secrets.randbelow(100) >= ROYAL_HUNT_CATCH_CHANCE_PERCENT:
+                    if self._effective_room_language(room) == "en":
+                        message = "🍀 No luck outside the round. Try again later."
+                    else:
+                        message = "🍀 لم يحالفك الحظ في الصيد هذه المرة؛ جرّب لاحقًا."
+                    self.send_room_text(room, message)
+                    return True
+                if item == "royal_dragon":
+                    catch_item = secrets.choice(("copper_dragon", "iron_dragon", "dragon_scale"))
+                else:
+                    catch_item = secrets.choice(("crystal_shard", "quartz_stone", "shiny_pebble"))
+            else:
+                event_rooms = event.get("rooms") or []
+                if not event_rooms or not any(_norm_room(room) == _norm_room(r) for r in event_rooms):
+                    self.send_room_text(room, "⏳ الجولة غير متاحة في هذه الغرفة؛ انتظر الإعلان فيها.")
+                    return True
+                if not event.get("announced", False):
+                    seconds = max(1, int(float(event.get("appears_at", now)) - now + 0.999))
+                    self.send_room_text(room, f"⏳ لم يظهر الصيد بعد؛ سيبدأ بعد {seconds} ثانية.")
+                    return True
+                multi_winner = bool(event.get("multi_winner", False))
+                caught_slots = event.setdefault("caught_slots", set())
+                sender_key = _norm_user(sender)
+                if multi_winner and sender_key in caught_slots:
+                    self.send_room_text(room, "🎯 لقد اصطدت في هذه الجولة بالفعل؛ انتظر الإعلان التالي.")
+                    return True
+                if event.get("kind") != item:
+                    current = "التنين" if event.get("kind") == "royal_dragon" else "الماسة"
+                    target = "التنين الملكي" if item == "royal_dragon" else "الألماسة الملكية"
+                    self.send_room_text(room, f"⏳ الصيد المتاح الآن هو {current}؛ لم تظهر {target} في هذه الجولة.")
+                    return True
+                if event.get("winner") and not multi_winner:
+                    # The first royal prize stays unique. Later claims are
+                    # redirected to the existing ordinary game without ending
+                    # the announcement window or altering its next schedule.
+                    delegate_to_mining = item == "royal_diamond"
+                    delegate_to_animals = item == "royal_dragon"
+                    event_id = event.get("id")
+                else:
+                    # Closed rounds award one winner. Open rounds award each
+                    # distinct participant at most once, serialized by this lock.
+                    if multi_winner:
+                        caught_slots.add(sender_key)
+                    else:
+                        event["winner"] = str(sender).strip().lstrip("@")
+                        event["winner_key"] = sender_key
+                    event_id = event.get("id")
+                    catch_item = item
+        if delegate_to_mining:
+            resolved_user_id = str(user_id or _stored_user_id(sender, preferred_room=room) or "").strip()
+            if not resolved_user_id:
+                resolved_user_id = "name:" + _norm_user(sender)
+            self.log("[ROYAL-HUNT] royal diamond already claimed; delegate to ordinary mining", sender, "room=", room)
+            return self._execute_mining_command_with_id(room, "الماس", sender, resolved_user_id)
+        if delegate_to_animals:
+            self.log("[ROYAL-HUNT] royal arrow already claimed; delegate to animal hunt", sender, "room=", room)
+            return self._fishing_shoot(room, sender, force_animal=True)
         try:
-            threading.Thread(
-                target=self._royal_hunt_winner_worker,
-                args=(room, sender, item, event_id),
-                name="royal-hunt-winner",
-                daemon=True,
-            ).start()
+            pool = getattr(self, "_royal_hunt_award_pool", None)
+            if pool is None:
+                pool = self._royal_hunt_award_pool = ThreadPoolExecutor(
+                    max_workers=1,
+                    thread_name_prefix="royal-hunt-award"
+                )
+            pool.submit(
+                self._royal_hunt_winner_worker,
+                room, sender, item, event_id, catch_item, multi_winner,
+            )
         except Exception as exc:
             self.log("[ROYAL-HUNT] winner worker start failed:", repr(exc))
-            self.send_room_text(room, "⚠️ تم تسجيل الفوز، لكن تعذر بدء تجهيز بطاقة الفوز. أبلغ الماستر.")
+            if event_id is not None:
+                with self._royal_hunt_lock:
+                    event = getattr(self, "_royal_hunt_event", None)
+                    if isinstance(event, dict) and event.get("id") == event_id:
+                        event.get("caught_slots", set()).discard(_norm_user(sender))
+                    if isinstance(event, dict) and event.get("id") == event_id and event.get("winner_key") == _norm_user(sender):
+                        event["winner"] = ""
+                        event["winner_key"] = ""
+            self.send_room_text(room, "⚠️ تعذر تجهيز نتيجة الصيد؛ أبلغ الماستر.")
         return True
 
-    def _royal_hunt_winner_worker(self, room, sender, item, event_id=None):
+    def _royal_hunt_winner_worker(self, room, sender, item, event_id=None, catch_item=None, multi_winner=False):
         """Award the winner and fan out the winner card away from the receive loop."""
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            with self._royal_hunt_lock:
-                current = getattr(self, "_royal_hunt_event", None)
-                if not event_id or not isinstance(current, dict) or current.get("id") != event_id:
-                    break
-                completed_at = float(current.get("opening_complete_at", 0) or 0)
-                if completed_at:
-                    remaining = 0.35 - (time.monotonic() - completed_at)
-                    if remaining > 0:
-                        time.sleep(min(remaining, 0.05))
-                        continue
-                    break
-            time.sleep(0.02)
         try:
-            self._royal_hunt.add(sender, sender, item, room)
-            value = ROYAL_DRAGON_VALUE if item == "royal_dragon" else ROYAL_DIAMOND_VALUE
+            catch_item = catch_item or item
+            labels = {
+                "royal_dragon": "التنين الملكي 🐉", "copper_dragon": "تنين نحاسي 🟤",
+                "iron_dragon": "تنين حديدي ⚙️", "dragon_scale": "حرشفة تنين ✨",
+                "royal_diamond": "الألماسة الملكية 💎", "crystal_shard": "قطعة كريستال 🔹",
+                "quartz_stone": "حجر كوارتز ⚪", "shiny_pebble": "حصاة لامعة ✨",
+            }
+            values = {
+                "royal_dragon": ROYAL_DRAGON_VALUE, "royal_diamond": ROYAL_DIAMOND_VALUE,
+                "copper_dragon": 10_000_000, "iron_dragon": 5_000_000,
+                "dragon_scale": 1_000_000, "crystal_shard": 1_000_000,
+                "quartz_stone": 500_000, "shiny_pebble": 100_000,
+            }
+            value = values.get(catch_item, 100_000)
+            self._royal_hunt.add(sender, sender, catch_item, room)
             _add_points(sender, value, repay_loan=True)
             base = _public_base_url()
-            label = "التنين الملكي 🐉" if item == "royal_dragon" else "الألماسة الملكية 💎"
-            avatar_url = getattr(self, "user_photos", {}).get(_norm_user(sender), "") or self._lookup_profile_photo(sender)
-            winner_card = self._render_royal_winner_card(item, sender, avatar_url)
-            optimized = _optimize_social_media_asset(winner_card) if winner_card else None
+            label = labels.get(catch_item, "صيد رمزي ✨")
+            is_main_prize = catch_item in {"royal_dragon", "royal_diamond"}
+            optimized = None
+            # Render one main-prize card per catch; a single worker serializes
+            # image work and avoids concurrent media bursts on the shared socket.
+            if is_main_prize:
+                avatar_url = getattr(self, "user_photos", {}).get(_norm_user(sender), "") or self._lookup_profile_photo(sender)
+                winner_card = self._render_royal_winner_card(catch_item, sender, avatar_url)
+                optimized = _optimize_social_media_asset(winner_card) if winner_card else None
             media = f"{base}/publish/{quote(Path(optimized).name)}" if base and optimized else ""
-            message = f"🏆 @{str(sender).lstrip('@')} اصطاد {label}!\n💰 الجائزة: +{_fmt_points(value)} نقطة\n📷 اسم الفائز وصورته داخل بطاقة الفوز."
-            rooms = sorted({str(r).strip() for r in (self._active_rooms() or []) if str(r).strip()} | {str(room).strip()})
-            def deliver(target):
-                try:
-                    self.send_room_text(target, message)
-                    if media:
-                        self.send_room_media(target, media, "image")
-                except Exception as exc:
-                    self.log("[ROYAL-HUNT] result failed:", target, repr(exc))
-            if rooms:
-                with ThreadPoolExecutor(max_workers=max(1, len(rooms)), thread_name_prefix="royal-result") as pool:
-                    list(pool.map(deliver, rooms))
+            message = f"🏆 @{str(sender).lstrip('@')} اصطاد {label}!\n💰 الجائزة: +{_fmt_points(value)} نقطة"
+            # During an explicitly opened multi-winner flow, keep each catch
+            # (text and winner card) inside the room where it happened. Once the
+            # flow is closed, the normal behavior is restored: send both to all
+            # active rooms. Scope is captured at claim time so a later close
+            # cannot unexpectedly redirect an already-earned open-round result.
+            result_room_source = list(self._active_rooms() or []) + [str(room).strip()]
+            all_rooms = sorted(
+                {str(r).strip() for r in result_room_source if str(r).strip()},
+                key=str.casefold,
+            )
+            all_rooms = [target for target in all_rooms if target]
+            result_rooms = [str(room).strip()] if multi_winner else all_rooms
+            result_rooms = [target for target in result_rooms if target]
+            if result_rooms:
+                lock = getattr(self, "_royal_result_broadcast_lock", None)
+                if lock is None:
+                    lock = self._royal_result_broadcast_lock = threading.Lock()
+                gap = max(0.10, min(1.0, float(os.getenv("GAME_RESULT_PACKET_GAP_SECONDS", "0.2") or 0.2)))
+                with lock:
+                    for room_index, target in enumerate(result_rooms):
+                        try:
+                            sent = self.send_room_text(target, message)
+                            if sent is False:
+                                self.log("[ROYAL-HUNT] result text rejected:", target)
+                        except Exception as exc:
+                            self.log("[ROYAL-HUNT] result text failed:", target, repr(exc))
+                        if media:
+                            time.sleep(gap)
+                            try:
+                                image_sent = self.send_room_media(target, media, "image")
+                                if image_sent is False:
+                                    self.log("[ROYAL-HUNT] winner image rejected:", target, media)
+                                else:
+                                    self.log(
+                                        "[ROYAL-HUNT] winner image sent:",
+                                        "room_only" if multi_winner else "all_rooms",
+                                        target, catch_item,
+                                    )
+                            except Exception as exc:
+                                self.log("[ROYAL-HUNT] winner image failed:", target, repr(exc))
+                        if room_index < len(result_rooms) - 1:
+                            time.sleep(gap)
         except Exception as exc:
             self.log("[ROYAL-HUNT] winner processing failed:", repr(exc))
             try:
@@ -21459,12 +23627,12 @@ class TalkinBot:
             if self._configured_room_language(target_room) == "en":
                 announcement = (
                     "🎯 Ordinary Shot round is open!\n"
-                    "🐉 Dragon spotted — send Shot to catch it for 1,000,000 points."
+                    "🐉 Dragon spotted — send Shot to catch it for 1,000,000,000 points."
                 )
             else:
                 announcement = (
                     "🎯 جولة الشوت العادي بدأت!\n"
-                    "🐉 ظهر التنين — أرسل «شوت» فقط لصيده والفوز بمليون نقطة."
+                    "🐉 ظهر التنين — أرسل «شوت» فقط لصيده والفوز بمليار نقطة."
                 )
             try:
                 if opening_barrier is not None:
@@ -21494,7 +23662,7 @@ class TalkinBot:
         self.log("[FISHING] event opened", self._fishing_event_seq, "rooms=", len(rooms))
         return event
 
-    def _fishing_shoot(self, room, sender):
+    def _fishing_shoot(self, room, sender, force_animal=False):
         username = str(sender or "").strip().lstrip("@")
         user_key = _norm_user(username)
         now = time.time()
@@ -21539,7 +23707,11 @@ class TalkinBot:
                 else:
                     self._fishing_cooldowns = cooldowns
                 dragon_pending = str(getattr(self, "_fishing_dragon_pending", "") or "")
-                dragon = event_id is not None and not bool(getattr(self, "_fishing_dragon_caught", False)) and not dragon_pending
+                dragon = (
+                    not force_animal and event_id is not None
+                    and not bool(getattr(self, "_fishing_dragon_caught", False))
+                    and not dragon_pending
+                )
                 if dragon:
                     self._fishing_dragon_pending = user_key
 
@@ -21567,7 +23739,7 @@ class TalkinBot:
             ("🐻", "دب", "Bear", 5_000),
         )
         emoji, animal_ar, animal_en, reward = (
-            ("🐉", "التنين النادر", "Rare dragon", 1_000_000)
+            ("🐉", "التنين النادر", "Rare dragon", 1_000_000_000)
             if dragon else secrets.choice(animals)
         )
         try:
@@ -22525,7 +24697,7 @@ class TalkinBot:
         return self._classify_picture_name(name)
 
     def _picture_search_queries_for_name(self, name, gender=None):
-        """Pick 20% playful monkey results and otherwise an adult SFW gender-matched portrait."""
+        """Pick 20% playful monkey results for the separate lookalike feature."""
         gender = gender or self._picture_gender_hint(name)
         if secrets.randbelow(100) < 20:
             return ("قرود لطيفة", "قرود مضحكة", "monkeys safe for work", "قرود في الطبيعة")
@@ -22551,49 +24723,52 @@ class TalkinBot:
         """Return 20% monkey images and otherwise adult male/female portraits.
 
         A one-token username (or explicit @username) uses its known room/name
-        gender when available. Unknown usernames and the no-argument command
-        alternate randomly between adult men and women. Multi-word subjects
-        remain normal SafeSearch web searches.
+        gender when available. Unknown usernames get a neutral adult portrait;
+        only the no-argument command chooses a random portrait category.
+        Multi-word subjects remain normal strict-SafeSearch web searches.
         """
         text = str(requested or "").strip()
         normalized = _norm_user(text)
         category = ""
         if not text:
-            if secrets.randbelow(100) < 20:
+            if secrets.randbelow(100) < 30:
                 category = "monkey"
             else:
                 category = secrets.choice(("men", "women"))
         elif any(word in normalized for word in ("قرد", "قرود", "شمبانزي", "monkey", "chimp")):
             category = "monkey"
-        elif any(word in normalized for word in ("شاب", "شباب", "رجل", "رجال", "وسيم", "وسيمين")):
+        elif (normalized in {"مز", "صيد مز"} or
+              any(word in normalized.split() for word in ("شاب", "شباب", "رجل", "رجال", "وسيم", "وسيمين"))):
             category = "men"
-        elif any(word in normalized for word in ("بنت", "بنات", "فتاه", "فتاة", "نساء", "امراه", "مراه", "حلوه", "حلوة")):
+        elif (normalized in {"مزه", "مزة", "صيد مزه", "صيد مزة"} or
+              any(word in normalized.split() for word in ("بنت", "بنات", "فتاه", "فتاة", "نساء", "امراه", "مراه", "حلوه", "حلوة"))):
             category = "women"
         else:
             # A single token is treated as a Talkin username (including a
             # name-only handle such as Ahmed); multi-word values remain topics.
             is_username = text.startswith("@") or not re.search(r"\s", text) or gender in ("male", "female")
             if is_username:
-                if secrets.randbelow(100) < 20:
-                    category = "monkey"
-                else:
-                    category = gender if gender in ("male", "female") else secrets.choice(("men", "women"))
+                # Never guess a member's gender from an unknown username.
+                # Use a neutral adult portrait unless roster/name metadata is known.
+                category = gender if gender in ("male", "female") else "person"
             else:
-                return f"{text} portrait safe for work", text, False
+                return f"{text} portrait fully clothed safe for work", text, False
 
         if category == "monkey":
             return "monkeys wildlife", "قرود", True
         if category == "men" or category == "male":
-            return "handsome adult men portraits fully clothed", "شباب وسيمين بالغين", False
-        return "beautiful adult women portraits fully clothed", "نساء بالغات", False
+            return "adult man portrait fully clothed safe for work", "صورة رجل بالغ", False
+        if category == "women" or category == "female":
+            return "adult woman portrait fully clothed safe for work", "صورة امرأة بالغة", False
+        return "adult person portrait fully clothed safe for work", "صورة شخصية مناسبة", False
 
     def _handle_internet_picture_command(self, room, body, sender):
         """Search the web for a random image; this is separate from account avatars."""
         text = str(body or "").strip()
-        if text.casefold() == ".صوره":
+        if text.casefold() in {".صوره", ".صورة"}:
             requested = ""
         else:
-            match = re.fullmatch(r"\.صوره(?:@|\s+)(.+)", text, re.I)
+            match = re.fullmatch(r"\.(?:صوره|صورة)(?:@|\s+)(.+)", text, re.I)
             if not match:
                 return False
             requested = match.group(1).strip()
@@ -22667,7 +24842,7 @@ class TalkinBot:
                 busy.discard(key)
 
         try:
-            threading.Thread(target=worker, name="internet-picture-search", daemon=True).start()
+            self._image_executor.submit(worker)
         except Exception as exc:
             busy.discard(key)
             self.log("[RANDOM-PICTURE] worker start failed:", type(exc).__name__)
@@ -23622,11 +25797,13 @@ class TalkinBot:
         sent = 0
         for r in self._active_rooms():
             try:
-                if winner_photo_url and not _game_results_disabled_for_room(r):
+                # sf@off suppresses the complete result in this room, not only its artwork.
+                if _game_results_disabled_for_room(r):
+                    continue
+                if winner_photo_url:
                     self.send_room_media(r, winner_photo_url, "image")
                 if url:
-                    if not _game_results_disabled_for_room(r):
-                        self.send_room_media(r, url, "image")
+                    self.send_room_media(r, url, "image")
                 self.send_room_text(r, text)
                 sent += 1
             except Exception:
@@ -24337,98 +26514,137 @@ class TalkinBot:
         return True
 
     def _random_social_hunt_game(self, room, sender, command):
-        """Pick a live room member and send a profile/fallback portrait."""
+        """Pick a live member from this room and send that member's real avatar."""
         english = self._effective_room_language(room) == "en"
         female_photo = str(command or "").strip() == "صيد مزه"
         requested_gender = "female" if female_photo else "male"
         room_members = self._fun_room_members(room, sender)
-        # Both hunt variants must select from the live roster of this room and
-        # must not fall back to a mixed/unknown candidate.
+        # Both variants select only from this room's live roster.
         candidates = [
             member for member in room_members
             if self._picture_gender_hint(member) == requested_gender
         ]
-        # If no member matches the requested gender, keep the game usable by
-        # choosing randomly from the same room roster as a fallback.
         if not candidates:
             candidates = list(room_members)
         if not candidates:
             self.send_room_text(
                 room,
-                ("No other male room member is available for this game." if requested_gender == "male"
-                 else "No other female room member is available for this game.") if english else
-                ("لم أجد عضواً ذكراً آخر متاحاً في الغرفة لهذه اللعبة." if requested_gender == "male"
-                 else "لم أجد عضوةً أنثى أخرى متاحةً في الغرفة لهذه اللعبة."),
+                ("No other room member is available for this game." if english else
+                 "لم أجد عضواً آخر موجوداً في هذه الغرفة للعبة حالياً."),
             )
             return True
         if not self._game_cooldown_notice(room, sender, 30.0, str(command)):
             return True
+
         target = secrets.choice(candidates)
-        target_key = _norm_user(target)
-        photo_url = str(getattr(self, "user_photos", {}).get(target_key, "") or "").strip()
-        if not photo_url:
-            photo_url = self._lookup_profile_photo(target)
-        fallback_used = False
-        if not photo_url:
-            # A missing Talkin profile photo must not stop the game. Search a
-            # gender-specific, SFW portrait on the public image sources; the
-            # final LoremFlickr URL keeps the game usable if search providers
-            # temporarily block the hosting IP.
-            query = "beautiful woman portrait safe for work" if female_photo else "handsome man portrait safe for work"
+        busy = getattr(self, "_social_hunt_photo_busy", set())
+        busy_key = (_norm_room(room), _norm_user(sender))
+        if busy_key in busy:
+            return True
+        busy.add(busy_key)
+        self._social_hunt_photo_busy = busy
+        response_language = self._capture_room_response_language(room)
+
+        def worker():
             try:
-                photo_url = _search_lookalike_image(query)
+                target_key = _norm_user(target)
+
+                def cached_photo():
+                    photos = getattr(self, "user_photos", {})
+                    if not isinstance(photos, dict):
+                        return ""
+                    for key in (target_key, str(target).casefold()):
+                        value = str(photos.get(key) or "").strip()
+                        if value.startswith(("http://", "https://", "//")):
+                            return "https:" + value if value.startswith("//") else value
+                    profile_ids = getattr(self, "user_profile_ids", {})
+                    if isinstance(profile_ids, dict):
+                        user_id = str(profile_ids.get(target_key) or "").strip()
+                        if user_id:
+                            value = str(photos.get("id:" + user_id) or "").strip()
+                            if value.startswith(("http://", "https://", "//")):
+                                return "https:" + value if value.startswith("//") else value
+                    return ""
+
+                photo_url = cached_photo()
+                if not photo_url:
+                    try:
+                        photo_url = self._lookup_profile_photo(target, preferred_room=room)
+                    except Exception as exc:
+                        self.log("[SOCIAL-HUNT] profile table lookup failed:", target_key, type(exc).__name__)
+
+                # Ask Talkin for the exact user's avatar if it is not already cached.
+                if not photo_url:
+                    for alternate in (False, True):
+                        try:
+                            self._request_native_profile_lookup(target, alternate=alternate)
+                        except Exception as exc:
+                            self.log("[SOCIAL-HUNT] native profile lookup failed:", target_key, type(exc).__name__)
+                        deadline = time.monotonic() + 2.5
+                        while time.monotonic() < deadline:
+                            photo_url = cached_photo()
+                            if photo_url:
+                                break
+                            stop_event = getattr(self, "stop_event", None)
+                            if stop_event is not None and stop_event.is_set():
+                                break
+                            time.sleep(0.25)
+                        if photo_url:
+                            break
+
+                if not photo_url:
+                    # Refresh this room's member avatars once; keep the target fixed.
+                    try:
+                        self._request_native_profile_roster(room, legacy=False)
+                    except Exception as exc:
+                        self.log("[SOCIAL-HUNT] room roster refresh failed:", type(exc).__name__)
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline:
+                        photo_url = cached_photo()
+                        if photo_url:
+                            break
+                        time.sleep(0.25)
+
+                if english:
+                    label = "Beauty Hunt" if female_photo else "Handsome Hunt"
+                    result = (f"🎯 {label}!\n👤 @{sender} selected room member: @{target}.\n"
+                              "🖼️ The image below is the selected member's actual Talkin profile photo.")
+                else:
+                    label = "صيد المزة" if female_photo else "صيد المز"
+                    result = (f"🎯 {label}!\n👤 @{sender} اختار العضو: @{target}.\n"
+                              "🖼️ الصورة المعروضة هي صورة حساب العضو نفسه من Talkin.")
+
+                if not photo_url:
+                    result += ("\n⚠️ This member has no accessible profile photo." if english else
+                               "\n⚠️ لم أتمكن من جلب صورة حساب هذا العضو؛ لم أستبدلها بصورة شخص آخر.")
+                    self.send_room_text(room, result)
+                    return
+
+                try:
+                    sent = self.send_room_media(room, photo_url, "image") is not False
+                except Exception as exc:
+                    sent = False
+                    self.log("[SOCIAL-HUNT] real avatar send failed:", target_key, repr(exc))
+                if not sent:
+                    result += ("\n⚠️ Talkin could not deliver the profile photo." if english else
+                               "\n⚠️ وجدت صورة الحساب لكن تعذر إرسالها إلى الغرفة.")
+                self.send_room_text(room, result)
+                self.log("[SOCIAL-HUNT] selected in-room profile photo:", target_key, "sent=", sent)
             except Exception as exc:
-                self.log("[SOCIAL-HUNT] fallback image search failed:", repr(exc))
-            if not photo_url:
-                lock = secrets.randbelow(1_000_000) + 1
-                tags = "woman,portrait" if female_photo else "man,portrait"
-                photo_url = f"https://loremflickr.com/640/480/{tags}?lock={lock}"
-            fallback_used = bool(photo_url)
-        image_sent = False
-        if photo_url:
-            try:
-                image_sent = self.send_room_media(room, photo_url, "image") is not False
-            except Exception as exc:
-                self.log("[SOCIAL-HUNT] image delivery failed:", room, repr(exc))
-        if not image_sent and not fallback_used:
-            # A saved profile URL may be stale or inaccessible; retry with a
-            # gender-matched public portrait before reporting a missing image.
-            query = "beautiful woman portrait safe for work" if female_photo else "handsome man portrait safe for work"
-            try:
-                fallback_url = _search_lookalike_image(query, exclude_urls=[photo_url] if photo_url else None)
-            except Exception as exc:
-                self.log("[SOCIAL-HUNT] fallback image search failed:", repr(exc))
-                fallback_url = None
-            if not fallback_url:
-                lock = secrets.randbelow(1_000_000) + 1
-                tags = "woman,portrait" if female_photo else "man,portrait"
-                fallback_url = f"https://loremflickr.com/640/480/{tags}?lock={lock}"
-            try:
-                image_sent = self.send_room_media(room, fallback_url, "image") is not False
-                fallback_used = image_sent
-            except Exception as exc:
-                self.log("[SOCIAL-HUNT] fallback image delivery failed:", room, repr(exc))
-        hunter_plain, target_plain = str(sender).strip().lstrip("@"), str(target).strip().lstrip("@")
-        if english:
-            label = "Beauty Hunt" if female_photo else "Handsome Hunt"
-            action = f"@{hunter_plain} caught a beauty: @{target_plain}" if female_photo else f"@{hunter_plain} caught a handsome man: @{target_plain}"
-            result = f"🎯 {label}!\n👤 {action}.\n🖼️ This is the selected member's profile photo."
-            if not image_sent:
-                result += "\n⚠️ The portrait could not be downloaded."
-            elif fallback_used:
-                result += "\n🖼️ A random gender-matched internet portrait was used because no profile photo was available."
-        else:
-            label_ar = "صيد المزة" if female_photo else "صيد المز"
-            action = f"@{hunter_plain} اصطاد مزه: @{target_plain}" if female_photo else f"@{hunter_plain} اصطادت مز: @{target_plain}"
-            result = (
-                f"🎯 {label_ar}!\n👤 {action}.\n"
-                "🖼️ هذه صورة بروفايل العضو المختار."
-            )
-            if not image_sent:
-                result += "\n⚠️ تعذر تحميل الصورة البديلة حالياً."
-            elif fallback_used:
-                result += "\n🖼️ لم توجد صورة بروفايل؛ تم استخدام صورة عشوائية من الإنترنت مناسبة للنوع."
-        self.send_room_text(room, result)
+                self.log("[SOCIAL-HUNT] worker failed:", room, target, repr(exc))
+                try:
+                    self.send_room_text(room, "❌ تعذر إكمال لعبة الصيد الآن؛ حاول مرة أخرى.")
+                except Exception:
+                    pass
+            finally:
+                busy.discard(busy_key)
+
+        try:
+            self._image_executor.submit(self._localized_room_worker(room, response_language, worker))
+        except Exception as exc:
+            busy.discard(busy_key)
+            self.log("[SOCIAL-HUNT] worker could not start:", type(exc).__name__)
+            self.send_room_text(room, "❌ تعذر بدء جلب صورة العضو الآن؛ حاول مرة أخرى.")
         return True
 
     def _court_social_game(self, room, sender, command):
@@ -24510,7 +26726,13 @@ class TalkinBot:
                     # Wikipedia/Wikimedia often index one but not the other.
                     for subject in (english_name, display_name):
                         try:
-                            image_urls = _search_lookalike_images(subject, limit=12)
+                            # Prefer the person's Wikipedia article lead image so
+                            # the photo is tied to the selected public figure.
+                            image_urls = _search_wikipedia_portrait_images(subject, limit=5)
+                            if not image_urls:
+                                # Commons search is still tied to the exact public
+                                # figure's name; never substitute a generic portrait.
+                                image_urls = _search_commons_image_files(subject, limit=5)
                         except Exception as exc:
                             failures.append(f"search:{type(exc).__name__}")
                             continue
@@ -24589,7 +26811,7 @@ class TalkinBot:
             finally:
                 busy.discard(key)
 
-        threading.Thread(target=self._localized_room_worker(room, response_language, worker), name="celebrity-partner-search", daemon=True).start()
+        self._image_executor.submit(self._localized_room_worker(room, response_language, worker))
         return True
 
     def _fun_game(self, room, sender, command):
@@ -24627,7 +26849,7 @@ class TalkinBot:
         return True
 
     def _rare_diamond_event_worker(self):
-        """Run one round at a time; pause ten minutes after it closes."""
+        """Run one round at a time; pause five minutes after it closes."""
         sequence = list(TIMED_TREASURE_GAMES)
         next_index = int(getattr(self, "_treasure_cycle_index", 0) or 0) % len(sequence)
         next_start = float(getattr(self, "_rare_diamond_next_due", time.time()))
@@ -24654,9 +26876,9 @@ class TalkinBot:
                         if _game_results_disabled_for_room(target_room):
                             continue
                         if self._effective_room_language(target_room) == "en":
-                            notice = f"⌛ {config['title_en']} round closed: the player limit ({required}) was not reached. Next game announcement in 10 minutes."
+                            notice = f"⌛ {config['title_en']} round closed: the player limit ({required}) was not reached. Next game announcement in 5 minutes."
                         else:
-                            notice = f"⌛ أُغلقت جولة {config['title_ar']} لعدم اكتمال العدد ({required}). الإعلان التالي بعد 10 دقائق."
+                            notice = f"⌛ أُغلقت جولة {config['title_ar']} لعدم اكتمال العدد ({required}). الإعلان التالي بعد 5 دقائق."
                         self.send_room_text(target_room, notice)
                     except Exception as exc:
                         self.log("[TREASURE-CYCLE] timeout notice failed:", target_room, repr(exc))
@@ -24673,7 +26895,7 @@ class TalkinBot:
                 if self._start_rare_diamond_event(game_key):
                     next_index = (next_index + 1) % len(sequence)
                     self._treasure_cycle_index = next_index
-                    next_start = float("inf")  # resolver/timeout schedules the ten-minute pause
+                    next_start = float("inf")  # resolver/timeout schedules the five-minute pause
                 else:
                     next_start = time.time() + 10.0
             except Exception as exc:
@@ -24730,7 +26952,7 @@ class TalkinBot:
                         f"{config['title_en']}\n{config['story_en']}\n"
                         f"🎮 Join by typing: {config['join_en']}\n"
                         f"👥 Gather {config['players']} brave players to unlock the grand finale.\n"
-                        f"🏆 A prize of {prize} points is waiting!\n"
+                        f"🏆 A prize of {config.get('prize_display', prize)} points is waiting!\n"
                         "⏳ You have 3 minutes — will you claim the win?"
                     )
                 else:
@@ -24739,7 +26961,7 @@ class TalkinBot:
                         f"{config['title_ar']}\n{config['story_ar']}\n"
                         f"🎮 للانضمام إلى الجولة، اكتب في الغرفة: {config['join_ar']}\n"
                         f"👥 اجمعوا {config['players']} مغامرين لاكتمال التحدي.\n"
-                        f"🏆 جائزة كبرى بانتظار الفائز: {prize} نقطة!\n"
+                        f"🏆 جائزة كبرى بانتظار الفائز: {config.get('prize_display', prize)} نقطة!\n"
                         "⏳ أمامكم 3 دقائق — من سيخطف الفوز؟"
                     )
                 self.send_room_text(target_room, announcement)
@@ -24882,7 +27104,7 @@ class TalkinBot:
             return False
 
     def _resolve_rare_diamond_event(self, round_id):
-        """Resolve a completed round, then start the ten-minute inter-game pause."""
+        """Resolve a completed round, then start the five-minute inter-game pause."""
         try:
             return self._resolve_rare_diamond_event_impl(round_id)
         finally:
@@ -24937,6 +27159,24 @@ class TalkinBot:
             self.log("[TREASURE-CYCLE] winner credit failed:", winner, repr(exc))
             winner_credit = {"ok": False}
 
+        if game_key == "city_volcano_escape":
+            for target_room in rooms:
+                if _game_results_disabled_for_room(target_room):
+                    continue
+                language_en = self._effective_room_language(target_room) == "en"
+                if language_en:
+                    result_text = (f"🌋 THE CITY VOLCANO ERUPTED! @{winner} escaped and survived!\n"
+                                   "🔥 The lava swallowed the other four players.\n🏆 Prize: 10b points.")
+                else:
+                    result_text = (f"🌋 انفجر البركان وابتلعت الحمم المدينة!\n"
+                                   f"🏃 @{winner} وحده نجح في الهروب ونجا!\n"
+                                   "🔥 ابتلع البركان بقية اللاعبين الأربعة.\n🏆 الجائزة: 10b.")
+                try:
+                    self.send_room_text(target_room, result_text)
+                    self._send_treasure_game_result_card(target_room, game_key, winner)
+                except Exception as exc:
+                    self.log("[TREASURE-CYCLE] volcano result send failed:", target_room, repr(exc))
+            return
         # Losers skip exactly the next doctor round; this is temporary, not a permanent ban.
         if game_key == "imperial_sickness":
             with self._doctor_ban_lock:
@@ -25415,7 +27655,7 @@ class TalkinBot:
                 self.send_room_text(room, f"🔒 @{sender_name} حسابك غير موثق لاستخدام الألعاب.\n{_verification_notice()}")
                 return True
             if not _games_enabled_for_room(room):
-                self.send_room_text(room, "🛑 الألعاب متوقفة في هذه الغرفة حالياً.")
+                self.send_private_text(sender_name, "🛑 الألعاب متوقفة في هذه الغرفة. العب في غرفة أخرى.")
                 return True
             amount = min(max(0, _get_points(sender_name)), STOCK_MARKET_MAX_INVESTMENT)
             if amount < 10:
@@ -25435,7 +27675,7 @@ class TalkinBot:
                 self.send_room_text(room, f"🔒 @{sender_name} حسابك غير موثق لاستخدام الألعاب.\n{_verification_notice()}")
                 return True
             if not _games_enabled_for_room(room):
-                self.send_room_text(room, "🛑 الألعاب متوقفة في هذه الغرفة حالياً.")
+                self.send_private_text(sender_name, "🛑 الألعاب متوقفة في هذه الغرفة. العب في غرفة أخرى.")
                 return True
             pending = getattr(self, "_stock_auto_gold_pending", {})
             order = pending.pop((_norm_room(room), _norm_user(sender_name)), None)
@@ -25504,7 +27744,7 @@ class TalkinBot:
                 self.send_room_text(room, f"🔒 @{sender_name} حسابك غير موثق لاستخدام الألعاب.\n{_verification_notice()}")
                 return True
             if not _games_enabled_for_room(room):
-                self.send_room_text(room, "🛑 الألعاب متوقفة في هذه الغرفة حالياً.")
+                self.send_private_text(sender_name, "🛑 الألعاب متوقفة في هذه الغرفة. العب في غرفة أخرى.")
                 return True
             if "ثعبان" in join_alias:
                 if self._snake_command(room, sender_name, "join"):
@@ -25529,7 +27769,7 @@ class TalkinBot:
                     self.send_room_text(room, f"🔒 @{sender_name} حسابك غير موثق لاستخدام الألعاب.\n{_verification_notice()}")
                     return True
                 if not _games_enabled_for_room(room):
-                    self.send_room_text(room, "🛑 الألعاب متوقفة في هذه الغرفة حالياً.")
+                    self.send_private_text(sender_name, "🛑 الألعاب متوقفة في هذه الغرفة. العب في غرفة أخرى.")
                     return True
                 game_key, waiting_wager = open_wagers[0]
                 game_name = str(waiting_wager.get("game") or game_key)
@@ -25642,8 +27882,17 @@ class TalkinBot:
             return True
         if low in ("العاب","ألعاب","لعب","games","game"):
             self.game_help(room, sender_name); return True
+        if _normalize_timed_treasure_command(original_raw) == "فحص بركان":
+            if not _is_primary_master(sender_name):
+                self.send_room_text(room, "🔒 أمر فحص البركان مخصص للماستر فقط.")
+                return True
+            self.send_room_text(room, f"🌋 فحص البركان — @{sender_name} يظهر الآن كأنه الناجي الفائز بجائزة 10b.")
+            sent = self._send_treasure_game_result_card(room, "city_volcano_escape", sender_name)
+            if not sent:
+                self.send_room_text(room, "⚠️ تعذر إرسال بطاقة فحص البركان. تحقق من أصول اللعبة وإعداد رابط الوسائط العام.")
+            return True
         if not _games_enabled_for_room(room):
-            self.send_room_text(room, "🛑 الألعاب متوقفة في هذه الغرفة حالياً.")
+            self.send_private_text(sender_name, "🛑 الألعاب متوقفة في هذه الغرفة. العب في غرفة أخرى.")
             return True
         if self._royal_hunt_command(room, sender_name, original_raw):
             return True
@@ -25973,7 +28222,7 @@ class TalkinBot:
                     "🎮 Games — wagers\n━━━━━━━━━━━━\nbet@amount — wager | duel@amount — duel\nmyluck@amount — luck wager\ninvestment@amount — investment game\nChoose the stake after the game command.",
                     "🎮 Games — bank and rewards\n━━━━━━━━━━━━\nbank million — million bank | billion — billion game\nfarm@item — plant a crop | stock — choose a market\nface@name — face game\nType ns for the next games list.",
                     "🎲 Room games — Ludo and Snake & Ladders\n━━━━━━━━━━━━\nludo — start Ludo; choose 1–4 players\n1 = play against the bot; 2–4 = multiplayer\nOther players type join. When the game starts, the player whose turn it is types rool to roll the die and move. First token to the finish wins.\nsnake — start Snake & Ladders; type join to enter.\nType ns for the next games list.",
-                    "🎮 More games\n━━━━━━━━━━━━\nmarriage, challenge, riddle, mood, horse, entertainment\nstock/market, steal@name, lookalike@name\nhunt a beauty / hunt a man — random member with a generic stock photo\nmy ex / khul / divorce — playful room-court games\nShot / شوت — ordinary dragon and animal hunt; arrow / سهم claims the royal dragon when its round is open. The first shot after a trip announcement catches the 1,000,000-point dragon.\nlightning, ruby, crash, detector\nType ns for the next games list.",
+                    "🎮 More games\n━━━━━━━━━━━━\nmarriage, challenge, riddle, mood, horse, entertainment\nstock/market, steal@name, lookalike@name\nhunt a beauty / hunt a man — random member from this room with their actual profile photo\nmy ex / khul / divorce — playful room-court games\nShot / شوت — ordinary dragon and animal hunt; arrow / سهم claims the royal dragon when its round is open. The first shot after a trip announcement catches the 1,000,000-point dragon.\nlightning, ruby, crash, detector\nType ns for the next games list.",
                     "🏏 Cricket\n━━━━━━━━━━━━\nMaster: start cricket game / stop cricket game.\nVerified players: .cr 1, choose 1–4 players, then each player types join. Choose 1 (bat) or 2 (defend), then send a score from 0 to 6 for each ball.\nType ns to return to the first game list.",
                 ],
                 4: [
@@ -26037,6 +28286,157 @@ class TalkinBot:
         # master-only management gate below.
         _body_text = str(body or "").strip()
         _body_low = _body_text.casefold()
+        # Cross-room role assignment from private chat, independent of the
+        # bot's current/default room: o@room@username / a@room@username / m@room@username.
+        cross_room_role = re.fullmatch(r"([oam])@([^@]+)@(.+)", _body_text, re.I | re.S)
+        if cross_room_role and is_private:
+            if not _is_primary_master(sender):
+                self.send_private_text(sender, "🔒 هذا الأمر متاح للماستر الأساسي فقط.")
+                return True
+            role_command, target_room, target_user = cross_room_role.groups()
+            target_room = target_room.strip()
+            target_user = target_user.strip().lstrip("@")
+            if not target_room or not target_user:
+                self.send_private_text(sender, "❌ الصيغة: o@اسم الغرفة@اسم المستخدم أو a@اسم الغرفة@اسم المستخدم أو m@اسم الغرفة@اسم المستخدم")
+                return True
+            operation = {"o": "owner", "a": "admin", "m": "member"}[role_command.casefold()]
+            role_label = {"owner": "أونر", "admin": "مشرف", "member": "عضو"}[operation]
+            try:
+                sent = self.request_admin_action(
+                    target_room, target_user, operation, sender,
+                    announce_room=False, private_confirmation=True,
+                )
+                if sent:
+                    self.send_private_text(
+                        sender,
+                        f"⏳ أُرسل طلب تغيير رتبة @{target_user} إلى {role_label}.\n"
+                        f"🏠 الغرفة: {target_room}\n"
+                        "بانتظار تأكيد الخادم؛ سأبلغك بالنتيجة في الخاص."
+                    )
+                else:
+                    self.send_private_text(sender, f"❌ تعذر إرسال طلب تغيير رتبة @{target_user} في الغرفة {target_room}.")
+            except Exception as exc:
+                self.log("[MOD] cross-room role command failed:", repr(exc))
+                self.send_private_text(sender, f"❌ تعذر تنفيذ الأمر: {exc}")
+            return True
+
+        # The independent system-admin invite commands are intentionally retired.
+        # Keep their names intercepted so they can never fall through to another
+        # command handler; the legacy `inv` path below remains untouched.
+        if _body_low in {"inva", "inva all", "دعوات نظام", "دعوات النظام", "system invites", "system invite all"}:
+            if _is_master_name(sender):
+                self.send_private_text(sender, "⛔ تم إيقاف نظام دعوات الأدمن الجديدة؛ أمر inv القديم لم يتغير.")
+            return True
+
+        private_system_invite = re.fullmatch(r"i@([^@]+)@([^@\s]+)", _body_text, re.I | re.S)
+        if private_system_invite:
+            if _is_master_name(sender):
+                self.send_private_text(sender, "⛔ تم إيقاف الدعوات الفردية الجديدة؛ أمر inv القديم لم يتغير.")
+            return True
+
+        # Legacy room-membership invitation from the private chat.
+        # Format: دعوة@room@username[@custom invitation text].
+        # This uses the same mediated XMPP MUC invitation path as the app; the
+        # invitation reason is shown with the platform's native Join action.
+        private_room_invite = re.fullmatch(
+            r"(?:دعوة|دعوه)@([^@]+)@([^@\s]+)(?:@(.+))?",
+            _body_text, re.I | re.S,
+        )
+        if private_room_invite:
+            if not is_private:
+                if room:
+                    self.send_room_text(room, "⚠️ استخدم دعوة الدخول الأصلية من خاص البوت فقط.")
+                return True
+            if not _is_master_name(sender):
+                self.send_private_text(sender, "🔒 إرسال دعوات الغرف من الخاص مخصص للماستر.")
+                return True
+            if not getattr(self, "invites_enabled", True):
+                self.send_private_text(sender, "🛑 الدعوات متوقفة حالياً. أرسل: تشغيل الدعوات")
+                return True
+            target_room, target_user, custom_reason = private_room_invite.groups()
+            target_room = str(target_room or "").strip()
+            target_user = str(target_user or "").strip().lstrip("@")
+            custom_reason = str(custom_reason or "").strip()
+            if not target_room or not target_user:
+                self.send_private_text(
+                    sender,
+                    "❌ الصيغة القديمة: دعوة@اسم الغرفة@اسم المستخدم@نص الدعوة (اختياري).",
+                )
+                return True
+            if not BOT_PWD:
+                self.send_private_text(
+                    sender,
+                    "❌ لا يمكن إنشاء دعوة الدخول الأصلية: متغير BOT_PWD أو BOT_PASSWORD غير مضبوط في الاستضافة.",
+                )
+                return True
+
+            reason = custom_reason or (
+                "📩 تمت دعوتك للانضمام إلى غرفة {room} في Talkinchat. "
+                "اضغط زر «انضمام» للدخول إلى الغرفة."
+            )
+            reason = (
+                reason.replace("{room}", target_room)
+                .replace("{username}", target_user)
+                .replace("{sender}", str(sender or INVITE_SENDER_NAME))
+            )
+            # The XMPP helper formats {room}; escape any other braces so a
+            # user's literal custom text cannot break invitation delivery.
+            reason = reason.replace("{", "{{").replace("}", "}}")
+            try:
+                timeout = max(10.0, float(os.getenv("INVITE_XMPP_TIMEOUT_SECONDS", "30")))
+            except Exception:
+                timeout = 30.0
+
+            def _send_private_native_invite():
+                try:
+                    result = send_room_membership_invites(
+                        BOT_ID,
+                        BOT_PWD,
+                        target_room,
+                        [target_user],
+                        reason=reason,
+                        should_continue=lambda: getattr(self, "invites_enabled", True),
+                        timeout=timeout,
+                    )
+                    queued_names = result.get("queued_usernames") if isinstance(result, dict) else []
+                    queued_keys = {_norm_user(name) for name in (queued_names or [])}
+                    if _norm_user(target_user) in queued_keys:
+                        self.send_private_text(
+                            sender,
+                            f"✅ أُرسلت دعوة دخول الغرفة إلى @{target_user}.\n"
+                            f"🏠 الغرفة: {target_room}\n"
+                            f"📝 نص الدعوة: {reason}\n"
+                            "📌 أُرسل طلب الدعوة الأصلي؛ ظهور زر الدخول واستلامه يعتمدان على خادم Talkin وتطبيق المستلم.",
+                        )
+                    else:
+                        failures = result.get("failed", []) if isinstance(result, dict) else []
+                        detail = str((failures[0] or {}).get("reason", "لم يقبل مسار الدعوة إرسال الطلب")) if failures else "لم يؤكد مسار XMPP كتابة الدعوة"
+                        self.send_private_text(
+                            sender,
+                            f"❌ لم تُرسل دعوة الدخول إلى @{target_user} في {target_room}.\n"
+                            f"السبب: {detail[:220]}\n"
+                            "لم أرسل رسالة نصية بديلة؛ لأنها لا تنشئ زر دخول.",
+                        )
+                except Exception as exc:
+                    self.log("[INV] private native room invitation failed:", repr(exc))
+                    self.send_private_text(
+                        sender,
+                        f"❌ تعذر إرسال دعوة الدخول الأصلية إلى @{target_user} في {target_room}.\n"
+                        f"السبب: {str(exc)[:220]}",
+                    )
+
+            threading.Thread(
+                target=_send_private_native_invite,
+                daemon=True,
+                name="private-native-room-invite",
+            ).start()
+            self.send_private_text(
+                sender,
+                f"⏳ جاري إنشاء دعوة دخول أصلية إلى @{target_user}.\n🏠 الغرفة: {target_room}\n"
+                "سأرسل لك نتيجة الإرسال في الخاص.",
+            )
+            return True
+
         # أمر استعلام تواجد المستخدم is@اسم أو is اسم
         m_is = re.fullmatch(r"(?:is@|is\s+@?)([^\s@]+)", _body_text, re.I)
         if m_is:
@@ -26537,7 +28937,7 @@ class TalkinBot:
             # a small gateway-safe pace.
             gap=max(0.08, float(os.getenv("FAST_ROOM_RESTORE_DELAY_SECONDS", "0.15") or 0.15))
         else:
-            gap=max(0.8, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "1.5") or 1.5))
+            gap=max(0.25, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.25") or 0.25))
         timeout=max(10.0, float(os.getenv("JOIN_CONFIRM_TIMEOUT_SECONDS", "20") or 20))
         with self._room_bulk_lock:
             for target in cleaned:
@@ -26816,7 +29216,35 @@ class TalkinBot:
         pending = getattr(self, "_pending_room_lists", {}).get(room_key)
         if not isinstance(pending, dict) or pending.get("request_id") != request_id:
             return False
+        self._trace_room_connection(
+            "INVITE_ROSTER_REQUEST_TIMEOUT",
+            room=str(pending.get("room") or room_key),
+            category=str(pending.get("request_type") or ""),
+            request_mode=str(pending.get("request_mode") or ""),
+            request_id=str(request_id),
+        )
         if pending.get("request_mode") != "app":
+            self._pending_room_lists.pop(room_key, None)
+            if pending.get("invite_collect"):
+                state = getattr(self, "_inv_roster_pending", None)
+                if isinstance(state, dict) and _norm_room(state.get("room")) == room_key:
+                    room = str(state.get("room") or pending.get("room") or "").strip()
+                    response_to = str(state.get("response_to") or BOT_MASTER or "").strip()
+                    self._inv_roster_pending = None
+                    with self.invite_lock:
+                        self.invite_pending = False
+                        self.invite_silent_master = False
+                    self.log("[INV] list request timed out after app and legacy attempts:",
+                             room, pending.get("request_type"))
+                    message = (
+                        f"⚠️ تعذر إكمال جمع أعضاء {room} بعد محاولتين؛ لم يبدأ إرسال أي أمر دعوة."
+                        if pending.get("system_all_collect") else
+                        "⚠️ تعذر تحميل قوائم الأعضاء كاملة من الخادم بعد محاولتين. لم أبدأ الدعوات؛ أعد أمر inv بعد قليل."
+                    )
+                    if pending.get("system_all_collect") and response_to:
+                        self.send_private_text(response_to, message)
+                    else:
+                        self.send_room_text(str(state.get("response_room") or room).strip(), message)
             return False
         pending["request_mode"] = "legacy"
         new_id = secrets.token_urlsafe(15)[:20]
@@ -26827,7 +29255,8 @@ class TalkinBot:
                 "room_admin", type_=pending.get("request_type") or "members_list",
                 room=pending.get("room", ""), to=BOT_ID, value="none", id_=new_id
             ))
-            timer = threading.Timer(10.0, self._room_list_request_timeout, args=(room_key, new_id))
+            timeout = 15.0 if pending.get("system_all_collect") else 10.0
+            timer = threading.Timer(timeout, self._room_list_request_timeout, args=(room_key, new_id))
             timer.daemon = True
             pending["timer"] = timer
             timer.start()
@@ -26835,7 +29264,22 @@ class TalkinBot:
             return True
         except Exception as exc:
             self.log("[ROOM-LIST] legacy retry failed:", repr(exc))
-            self._pending_room_lists.pop(room_key, None)
+            failed = self._pending_room_lists.pop(room_key, None)
+            if isinstance(failed, dict) and failed.get("invite_collect"):
+                state = getattr(self, "_inv_roster_pending", None)
+                if isinstance(state, dict) and _norm_room(state.get("room")) == room_key:
+                    room = str(state.get("room") or failed.get("room") or "").strip()
+                    response_to = str(state.get("response_to") or BOT_MASTER or "").strip()
+                    self._inv_roster_pending = None
+                    with self.invite_lock:
+                        self.invite_pending = False
+                        self.invite_silent_master = False
+                    self.log("[INV] collection stopped because the retry request failed; no invite sent:", room)
+                    if failed.get("system_all_collect") and response_to:
+                        self.send_private_text(
+                            response_to,
+                            f"⚠️ تعذر إرسال طلب جمع أعضاء {room} بعد المهلة؛ لم يبدأ إرسال أي أمر دعوة."
+                        )
             return False
 
     def _start_presence_native(self, target, sender, current_room=""):
@@ -27001,9 +29445,21 @@ class TalkinBot:
         source_room = str(result.get("_occupants_room") or "").strip()
         if not source_room:
             return False
-        pending = self._pending_room_lists.pop(_norm_room(source_room), None)
+        room_key = _norm_room(source_room)
+        pending = getattr(self, "_pending_room_lists", {}).get(room_key)
         if not isinstance(pending, dict):
             return False
+        # Category collection is sequential, but a late response from an
+        # earlier retry can arrive after the next category has been requested.
+        # ResultMessage.uid echoes Query.id_; reject mismatched tagged replies
+        # instead of assigning (for example) an old owners list to admins.
+        response_id = str(result.get("uid") or "").strip()
+        expected_id = str(pending.get("request_id") or "").strip()
+        if pending.get("invite_collect") and response_id and expected_id and response_id != expected_id:
+            self.log("[INV] ignored stale category response:", source_room,
+                     "expected=", expected_id, "received=", response_id)
+            return False
+        self._pending_room_lists.pop(room_key, None)
         timer = pending.get("timer")
         if timer:
             try:
@@ -27030,10 +29486,81 @@ class TalkinBot:
                 return self._fallback_bot_room_role_check(room_key, pending.get("request_id"))
             return self._finish_bot_room_role_check(room_key, missing=True)
 
-        # INV roster collection: each category is fetched separately. The
-        # response category is authoritative; then the next category is
-        # requested. Invitations start only after owners + admins + members
-        # have all been collected.
+        if pending.get("system_all_collect"):
+            if not SYSTEM_ADMIN_INVITES_ENABLED:
+                self._inv_roster_pending = None
+                with self.invite_lock:
+                    self.invite_pending = False
+                    self.invite_silent_master = False
+                self.log("[SYSTEM-INV] disabled; ignored pending roster reply")
+                return False
+            state = getattr(self, "_inv_roster_pending", None)
+            if not isinstance(state, dict) or _norm_room(state.get("room")) != room_key:
+                return False
+            users = self._extract_room_list_users(result)
+            bot_keys = {
+                _norm_user(BOT_ID), _norm_user(PRIMARY_BOT_ID),
+                _norm_user(getattr(self, "bot_id", "")),
+            }
+            bot_keys.discard("")
+            owner_roles = {"owner", "creator", "room_owner", "room_creator", "host"}
+            priorities = {
+                "owner": 4, "creator": 4, "room_owner": 4, "room_creator": 4, "host": 4,
+                "admin": 3, "moderator": 3, "mod": 3, "member": 2, "user": 2, "none": 1,
+            }
+            collected = {}
+            bot_is_owner = False
+            for user in users:
+                if not isinstance(user, dict):
+                    continue
+                username = str(user.get("username") or "").strip().lstrip("@")
+                key = _norm_user(username)
+                if not username or not key:
+                    continue
+                role = str(user.get("role") or "none").strip().casefold().replace(" ", "_")
+                if role in {"o", "roomowner", "roomcreator"}:
+                    role = {"o": "owner", "roomowner": "room_owner", "roomcreator": "room_creator"}[role]
+                if key in bot_keys:
+                    bot_is_owner = role in owner_roles
+                    continue
+                candidate = {
+                    "username": username,
+                    "role": role or "none",
+                    "user_id": str(user.get("user_id") or ""),
+                }
+                previous = collected.get(key)
+                if previous is None or priorities.get(role, 1) > priorities.get(previous.get("role", "none"), 1):
+                    collected[key] = candidate
+            if not collected:
+                self._inv_roster_pending = None
+                with self.invite_lock:
+                    self.invite_pending = False
+                    self.invite_silent_master = False
+                self.log("[SYSTEM-INV] complete roster response contained no usable members; no commands sent:", room_key)
+                recipient = str(state.get("response_to") or BOT_MASTER or "").strip()
+                if recipient:
+                    try:
+                        self.send_private_text(
+                            recipient,
+                            f"⚠️ لم تصل قائمة أعضاء كاملة قابلة للقراءة من {state.get('room') or room_key}؛ لم يبدأ الإرسال.",
+                        )
+                    except Exception:
+                        pass
+                return False
+            state["users"] = collected
+            state["queue"] = []
+            state["current"] = "complete_roster"
+            state["bot_is_owner"] = bot_is_owner
+            self.log(
+                "[SYSTEM-INV] collection phase complete:", state.get("room"),
+                "unique_members=", len(collected), "bot_is_owner=", bot_is_owner,
+                "; beginning command-send phase only after this point",
+            )
+            return self._request_next_inv_roster_category()
+
+        # INV gathers the same three authoritative server lists as l@o/l@a/l@m.
+        # Each response is category-specific; duplicates across responses are
+        # merged once, retaining the highest category (owner > admin > member).
         if pending.get("list_all_collect"):
             state = getattr(self, "_list_all_pending", None)
             if not isinstance(state, dict):
@@ -27061,46 +29588,40 @@ class TalkinBot:
                     if isinstance(item, dict):
                         name = str(item.get(1) or "").strip().lstrip("@")
                         if name:
-                            users.append({"username": name, "role": ""})
-            role = {"o": "owner", "a": "admin", "m": "member"}.get(code, "member")
-            # Capture the bot's own identity BEFORE excluding it from the
-            # invitation roster. This is the authoritative owner check.
-            bot_keys = {
-                _norm_user(BOT_ID), _norm_user(PRIMARY_BOT_ID),
-                _norm_user(getattr(self, "bot_id", "")),
-            }
+                            users.append({
+                                "username": name,
+                                "role": str(item.get(6) or item.get("role") or "unknown").strip().lower(),
+                            })
+            bot_keys = {_norm_user(BOT_ID), _norm_user(PRIMARY_BOT_ID), _norm_user(getattr(self, "bot_id", ""))}
             bot_keys.discard("")
-            bot_names = {
-                _norm_user(str(u.get("username") or "").strip().lstrip("@"))
-                for u in users
-                if isinstance(u, dict) and str(u.get("username") or "").strip()
-            }
-            if code == "o":
-                # Owner verification is authoritative: the bot must appear in
-                # the complete owners_list response. Never trust a stale local
-                # role cache, because that could start invitations after the
-                # bot was downgraded or removed as room owner.
-                state["bot_is_owner"] = bool(bot_keys.intersection(bot_names))
-                if not state["bot_is_owner"]:
-                    self.log("[INV] owner verification failed:", source_room,
-                             "bot=", BOT_ID, "owners=", sorted(bot_names))
-                    self.send_room_text(source_room, "❌ ارفع البوت أونر أولاً.")
-                    with self.invite_lock:
-                        self.invite_pending = False
-                        self.invite_silent_master = False
-                    self._inv_roster_pending = None
-                    return True
-
+            role_by_code = {"o": "owner", "a": "admin", "m": "member"}
+            role_rank = {"member": 1, "admin": 2, "owner": 3}
+            assigned_role = role_by_code.get(code)
+            if not assigned_role:
+                self.log("[INV] unexpected list category in server response:", code)
+                return False
+            live_users = state.setdefault("users", {})
             for u in users:
+                if not isinstance(u, dict):
+                    continue
                 name = str(u.get("username") or "").strip().lstrip("@")
-                if not name or _norm_user(name) == _norm_user(BOT_ID):
+                if not name:
                     continue
                 key = _norm_user(name)
-                state.setdefault("users", {})[key] = {
-                    "username": name,
-                    "role": role,
+                if key in bot_keys:
+                    if code == "o":
+                        state["bot_is_owner"] = True
+                    continue
+                candidate = {
+                    "username": name, "role": assigned_role,
                     "user_id": str(u.get("user_id") or ""),
                 }
+                previous = live_users.get(key)
+                if previous is None or role_rank[assigned_role] > role_rank.get(previous.get("role", "member"), 0):
+                    live_users[key] = candidate
+            self.log("[INV] live roster received:", source_room,
+                     "category=", code, "users=", len(users), "unique_total=", len(live_users),
+                     "bot_owner=", state.get("bot_is_owner", False))
             return self._request_next_inv_roster_category()
 
         # Presence (is@...) keeps its old private behavior.
@@ -27506,6 +30027,96 @@ class TalkinBot:
         """Giant-style persistent management commands. Returns True if consumed."""
         text=str(body or "").strip()
         low=text.casefold()
+
+        royal_control = " ".join(
+            low.replace("أ", "ا").replace("إ", "ا").replace("ة", "ه").split()
+        )
+        royal_controls = {
+            "وقف سهم": ("royal_dragon", True),
+            "ايقاف سهم": ("royal_dragon", True),
+            "وقف الماسه": ("royal_diamond", True),
+            "ايقاف الماسه": ("royal_diamond", True),
+            "اغلاق سهم": ("royal_dragon", "close"),
+            "اغلق سهم": ("royal_dragon", "close"),
+            "اغلاق الماسه": ("royal_diamond", "close"),
+            "اغلق الماسه": ("royal_diamond", "close"),
+            "فتح سهم": ("royal_dragon", "open"),
+            "فتح الماسه": ("royal_diamond", "open"),
+            "تشغيل سهم": ("royal_dragon", False),
+            "شغل سهم": ("royal_dragon", False),
+            "تشغيل الماسه": ("royal_diamond", False),
+            "شغل الماسه": ("royal_diamond", False),
+        }
+        if royal_control in royal_controls:
+            if not _is_primary_master(sender):
+                self.send_room_text(room, "🔒 هذا الأمر مخصص للماستر فقط.")
+                return True
+            kind, control = royal_controls[royal_control]
+            labels = {"royal_dragon": "السهم", "royal_diamond": "الماسة"}
+            announce_now = False
+            with self._royal_hunt_lock:
+                paused = getattr(self, "_royal_hunt_paused_kinds", set())
+                if not isinstance(paused, set):
+                    paused = self._royal_hunt_paused_kinds = set(paused or ())
+                open_kinds = getattr(self, "_royal_hunt_open_kinds", set())
+                if not isinstance(open_kinds, set):
+                    open_kinds = self._royal_hunt_open_kinds = set(open_kinds or ())
+                if control == "open":
+                    open_kinds.add(kind)
+                    paused.discard(kind)
+                    event = getattr(self, "_royal_hunt_event", None)
+                    if isinstance(event, dict) and time.time() < float(event.get("ends_at", 0) or 0):
+                        if event.get("kind") == kind:
+                            event["multi_winner"] = True
+                    else:
+                        self._royal_hunt_next_kind = kind
+                        self._royal_hunt_next_due = time.time()
+                        announce_now = True
+                    reply = (
+                        f"🏹 فُتح تدفق {labels[kind]}! سيُعلن عن الجولة، ويمكن لكل مشارك صيد واحد في كل جولة."
+                    )
+                elif control == "close":
+                    open_kinds.discard(kind)
+                    event = getattr(self, "_royal_hunt_event", None)
+                    if (isinstance(event, dict) and event.get("kind") == kind
+                            and time.time() < float(event.get("ends_at", 0) or 0)):
+                        event["multi_winner"] = False
+                        # If the open round already yielded catches, close it
+                        # for further claims; future rounds use single-winner mode.
+                        if event.get("caught_slots"):
+                            event["winner"] = event.get("winner") or "__closed_after_open__"
+                    reply = f"🔒 أُغلق التدفق المفتوح لـ{labels[kind]}؛ عادت القاعدة إلى فائز واحد في كل جولة."
+                elif control is True:
+                    paused.add(kind)
+                    event = getattr(self, "_royal_hunt_event", None)
+                    if isinstance(event, dict) and event.get("kind") == kind:
+                        event["opening_cancelled"] = True
+                        self._royal_hunt_event = None
+                    other = "royal_dragon" if kind == "royal_diamond" else "royal_diamond"
+                    self._royal_hunt_next_kind = other if other not in paused else kind
+                    self._royal_hunt_next_due = (
+                        float("inf") if len(paused) == 2
+                        else time.time() + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
+                    )
+                    reply = f"⏸️ تم إيقاف إعلانات جولات {labels[kind]}. لإعادة تشغيلها أرسل «تشغيل {labels[kind]}»."
+                else:
+                    paused.discard(kind)
+                    if not isinstance(getattr(self, "_royal_hunt_event", None), dict):
+                        self._royal_hunt_next_due = time.time() + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
+                    reply = f"▶️ تم تشغيل إعلانات جولات {labels[kind]} مجددًا."
+            self.send_room_text(room, reply)
+            if announce_now:
+                def start_opened_round():
+                    try:
+                        self._start_royal_hunt_event(kind)
+                    except Exception as exc:
+                        self.log("[ROYAL-HUNT] immediate open announcement failed:", repr(exc))
+                threading.Thread(
+                    target=start_opened_round,
+                    name="royal-hunt-open-" + kind,
+                    daemon=True,
+                ).start()
+            return True
 
         # Full-control secondary masters. The owner in BOT_MASTER alone may
         # grant or revoke this role; it is separate from verification masters.
@@ -27971,9 +30582,9 @@ class TalkinBot:
             data["all_room_results_enabled"] = True
             _save_game_control(data)
             response = (
-                "✅ تم تشغيل صور نتائج الألعاب في هذه الغرفة فقط."
+                "✅ تم تشغيل نتائج الألعاب في هذه الغرفة فقط."
                 if enable_results else
-                "⛔ تم إيقاف صور نتائج الألعاب في هذه الغرفة فقط."
+                "⛔ تم إيقاف نتائج الألعاب في هذه الغرفة فقط."
             )
             self.send_room_text(room, response)
             return True
@@ -29155,10 +31766,18 @@ class TalkinBot:
             if not target or amount is None or amount <= 0:
                 self.send_private_text(sender, "❌ الصيغة: sb@اسم المستخدم@عدد النقاط مثل 10m10b")
                 return True
-            result = _transfer_points(sender, target, amount)
+            # Manual point transfers are blocked while the sender has an
+            # outstanding Salafni loan. Internal game/reward transfers retain
+            # their previous behavior because they do not set block_if_loan.
+            result = _transfer_points(sender, target, amount, block_if_loan=True)
             if not result.get("ok"):
                 error = result.get("error")
-                if error in {"target_not_found", "sender_not_found"}:
+                if error == "outstanding_loan":
+                    message = (
+                        "⛔ لا يمكنك تحويل النقاط قبل سداد سلفتك. المبلغ المتبقي: "
+                        f"{_fmt_points(result.get('loan_debt', 0))} نقطة. استخدم أمر: سدد سلفتي."
+                    )
+                elif error in {"target_not_found", "sender_not_found"}:
                     message = "❌ فشل التحويل: اكتب اسم المستخدم الصحيح كما هو محفوظ في ملف النقاط. لم يتم خصم أي نقاط."
                 elif error == "insufficient":
                     message = f"❌ رصيدك غير كافٍ. رصيدك الحالي: {_fmt_points(result.get('sender_balance'))} نقطة. لم يتم خصم شيء."
@@ -29168,6 +31787,7 @@ class TalkinBot:
                     message = "⚠️ تعذر حفظ التحويل بأمان؛ لم يتم تأكيده. أعد المحاولة لاحقاً."
                 if _detect_text_language(text) == "en":
                     message = {
+                        "outstanding_loan": f"⛔ You cannot transfer points until your Salafni loan is repaid. Remaining debt: {_fmt_points(result.get('loan_debt', 0))} points. Use: سدد سلفتي.",
                         "target_not_found": "❌ Transfer failed: enter the exact username saved in the points file. No points were deducted.",
                         "sender_not_found": "❌ Transfer failed: your points account was not found. No points were deducted.",
                         "insufficient": f"❌ Insufficient balance: {_fmt_points(result.get('sender_balance'))} points. Nothing was deducted.",
@@ -29716,14 +32336,21 @@ class TalkinBot:
                     self.log("[ROOM] master cycle failed:", target, repr(exc))
             threading.Thread(target=_cycle_current_room, daemon=True, name="master-room-cycle").start()
             return True
-        if low in ("خروج","leave","exit") or low.startswith(("خروج ","leave ","exit ")):
+        if low in ("خروج", "leave", "exit"):
+            self.send_private_text(
+                sender,
+                "⚠️ لم أنفّذ خروجاً جماعياً. حدّد اسم الغرفة، أو استخدم «خروج الكل» صراحةً للخروج من جميع الغرف.",
+            )
+            return True
+        if low in ("خروج الكل", "leave all", "exit all"):
+            rooms = self.leave_all_rooms()
+            self.send_private_text(sender, f"✅ خرجت من جميع الغرف. العدد: {len(rooms)}")
+            return True
+        if low.startswith(("خروج ", "leave ", "exit ")):
             parts=text.split(None,1); target=parts[1].strip() if len(parts)==2 else ""
             if target:
                 ok=self.leave_room(target)
                 self.send_private_text(sender,f"{'✅ خرجت من الغرفة' if ok else '❌ تعذر الخروج'}: {target}")
-            else:
-                rooms=self.leave_all_rooms()
-                self.send_private_text(sender,f"✅ خرجت من جميع الغرف. العدد: {len(rooms)}")
             return True
         if (low.startswith("invmsg") or low.startswith("رسالةدعوة")
                 or low.startswith("invite message") or low.startswith("invmsg@")):
@@ -29811,7 +32438,13 @@ class TalkinBot:
                 response_to="",
             )
             return True
-        m_single_invite = re.fullmatch(r"(?:i@|دعوه?\s+|دعوة\s+)(.+)", text.strip(), re.I)
+        # Single-user invitation aliases. Accept both spaced and @ forms:
+        # دعوه username / دعوه@username / دعوة username / دعوة@username / i@username.
+        m_single_invite = re.fullmatch(
+            r"(?:i@|دعوة\s*@?\s*|دعوه?\s*@?\s*)(.+)",
+            text.strip(),
+            re.I,
+        )
         if m_single_invite:
             target = m_single_invite.group(1).strip().lstrip("@").strip()
             target_room = str(room or self.room or "").strip()
@@ -29836,16 +32469,43 @@ class TalkinBot:
                 self.send_private_text(sender, "⏳ جاري التحقق من رتبة البوت. أعد i@اسم_المستخدم بعد لحظات إذا لزم الأمر.")
                 return True
             try:
-                sent = self.send_private_invite(target, target_room, inviter=sender, allow_repeat=True)
-                msg = (f"✅ تم إرسال الدعوة الخاصة إلى @{target} للغرفة {target_room}."
-                       if sent else
-                       f"❌ تعذر إرسال الدعوة الخاصة إلى @{target} للغرفة {target_room}؛ تحقق من الاتصال واسم المستخدم.")
+                # 1) Post the platform's native invite command in the source room.
+                room_invite_sent = False
+                try:
+                    self.send_room_text(target_room, f"/inv@{target}")
+                    room_invite_sent = True
+                except Exception as room_exc:
+                    self.log("[INV] room invite command failed:", target, "room=", target_room, repr(room_exc))
+
+                # 2) Send the requested explanatory private message to the target.
+                private_text = f"📩 يدعوك {sender} للانضمام إلى غرفة {target_room}."
+                private_sent = False
+                try:
+                    private_result = self.send_query(
+                        encode_query("chat_message", type_="text", to=target, body=private_text)
+                    )
+                    private_sent = private_result is not False
+                    if private_sent:
+                        self.log("[INV] direct private room invitation sent:", target, "room=", target_room)
+                    else:
+                        self.log("[INV] direct private room invitation rejected:", target, "room=", target_room)
+                except Exception as private_exc:
+                    self.log("[INV] direct private room invitation failed:", target, "room=", target_room, repr(private_exc))
+
+                if room_invite_sent and private_sent:
+                    msg = f"✅ تم إرسال أمر الدعوة داخل الغرفة وإرسال رسالة خاصة إلى @{target}."
+                elif room_invite_sent:
+                    msg = f"⚠️ أُرسل أمر الدعوة داخل الغرفة، لكن تعذر إرسال الرسالة الخاصة إلى @{target}."
+                elif private_sent:
+                    msg = f"⚠️ أُرسلت الرسالة الخاصة إلى @{target}، لكن تعذر إرسال أمر الدعوة داخل الغرفة."
+                else:
+                    msg = f"❌ تعذر إرسال الدعوة إلى @{target}. تحقق من الاتصال واسم المستخدم."
                 if is_private:
                     self.send_private_text(sender, msg)
                 else:
                     self.send_room_text(target_room, msg)
             except Exception as exc:
-                msg = f"❌ تعذر إرسال الدعوة إلى @{target}: {exc}"
+                msg = f"❌ تعذر تنفيذ الدعوة إلى @{target}: {exc}"
                 if is_private:
                     self.send_private_text(sender, msg)
                 else:
@@ -30176,8 +32836,21 @@ class TalkinBot:
         # Check both the written description and text visible inside the image.
         publish_hit = self._find_publish_filter_hit(desc)
         ocr_text = ""
+        source_image_bytes = None
+        # Download once and share the same bytes with OCR + card rendering.
+        # This removes a duplicate external image fetch from the publish path.
         if not publish_hit:
-            ocr_text = self._ocr_publish_image(media_url)
+            try:
+                with _http_session().get(
+                    media_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"},
+                    timeout=(3, 8),
+                ) as image_response:
+                    image_response.raise_for_status()
+                    if len(image_response.content) <= 12 * 1024 * 1024:
+                        source_image_bytes = image_response.content
+            except Exception as image_fetch_error:
+                self.log("[PUBLISH] initial image fetch failed; continuing with fallback:", type(image_fetch_error).__name__)
+            ocr_text = self._ocr_publish_image(media_url, source_image_bytes)
             publish_hit = self._find_publish_filter_hit(ocr_text)
         if publish_hit:
             source = "الوصف" if self._find_publish_filter_hit(desc) else "الصورة"
@@ -30200,11 +32873,11 @@ class TalkinBot:
         reaction_codes={kind: base_code for kind in ("like", "love", "dislike", "comment", "report")}
         self.reaction_targets[base_code]={
             "publisher": sender, "kind": "image",
-            "description": desc or "منشور صورة", "created_at": time.time(),
+            "description": desc or "منشور صورة", "room": source_room or room, "created_at": time.time(),
         }
         caption=_message_template(
             "publish", "broadcast",
-            "🖼️ منشور صورة\n👤 {publisher}\n📝 {description}\n━━━━━━━━━━━━━\n👍 lk@{like}\n❤️ lv@{love}\n👎 dl@{dislike}\n💬 cm@{comment} msg\n🚨 report@{report} msg",
+            "🖼️ منشور صورة\n👤 {publisher}\n📝 {description}\n━━━━━━━━━━━━━\n👍 إعجاب lk@{like}\n❤️ أحببت lv@{love}\n👎 عدم إعجاب dl@{dislike}\n💬 تعليق cm@{comment} msg\n🚨 بلاغ report@{report} msg",
             publisher=_name_for_chat_text(sender), description=desc or "بدون وصف",
             source_label=source_room, code=base_code,
             like=reaction_codes["like"], love=reaction_codes["love"], dislike=reaction_codes["dislike"],
@@ -30219,7 +32892,7 @@ class TalkinBot:
             publisher_photo = self.user_photos.get(publisher_key, "")
             if not publisher_photo:
                 publisher_photo = self._lookup_profile_photo(sender)
-            card = render_publish_card(media_url, sender, publisher_photo)
+            card = render_publish_card(media_url, sender, publisher_photo, source_image_bytes=source_image_bytes)
             base = _public_base_url()
             if base:
                 publish_url = f"{base}/publish/{card.name}"
@@ -30237,7 +32910,7 @@ class TalkinBot:
                 if media_result is False:
                     errors.append((target, "تم رفض حزمة الصورة أو تجاوزت الحد المسموح"))
                     continue
-                self.send_room_text(target,caption)
+                self.send_room_text(target,self._localize_reaction_caption(caption, target))
                 ok+=1
             except Exception as e:
                 errors.append((target,str(e)))
@@ -30278,22 +32951,22 @@ class TalkinBot:
                     return True
         return False
 
-    def _ocr_publish_image(self, media_url):
-        """Extract visible text from a publish image for the same word filter.
-
-        OCR is best-effort: if OCR is unavailable or the image has no readable
-        text, publication continues normally. Arabic and English are both
-        scanned.
-        """
-        if not TESSERACT_AVAILABLE or not PIL_AVAILABLE or not media_url:
+    def _ocr_publish_image(self, media_url, image_bytes=None):
+        """Extract visible text from shared image bytes without a second download."""
+        if not TESSERACT_AVAILABLE or not PIL_AVAILABLE or (not media_url and image_bytes is None):
             return ""
         try:
             from io import BytesIO
-            r = requests.get(media_url, headers={"User-Agent":"Mozilla/5.0", "Accept":"image/*"}, timeout=(4,8))
-            r.raise_for_status()
-            if len(r.content) > 12 * 1024 * 1024:
+            if image_bytes is None:
+                with _http_session().get(
+                    media_url, headers={"User-Agent":"Mozilla/5.0", "Accept":"image/*"},
+                    timeout=(3, 7),
+                ) as response:
+                    response.raise_for_status()
+                    image_bytes = response.content
+            if len(image_bytes) > 12 * 1024 * 1024:
                 return ""
-            img = Image.open(BytesIO(r.content)).convert("RGB")
+            img = Image.open(BytesIO(image_bytes)).convert("RGB")
             # Keep OCR responsive on Railway while retaining enough detail for
             # Arabic text in normal phone screenshots/photos.
             max_side = 2200
@@ -30380,8 +33053,21 @@ class TalkinBot:
         # Check both the written description and text visible inside the image.
         publish_hit = self._find_publish_filter_hit(desc)
         ocr_text = ""
+        source_image_bytes = None
+        # Download once and share the same bytes with OCR + card rendering.
+        # This removes a duplicate external image fetch from the publish path.
         if not publish_hit:
-            ocr_text = self._ocr_publish_image(media_url)
+            try:
+                with _http_session().get(
+                    media_url, headers={"User-Agent": "Mozilla/5.0", "Accept": "image/*"},
+                    timeout=(3, 8),
+                ) as image_response:
+                    image_response.raise_for_status()
+                    if len(image_response.content) <= 12 * 1024 * 1024:
+                        source_image_bytes = image_response.content
+            except Exception as image_fetch_error:
+                self.log("[PUBLISH] initial image fetch failed; continuing with fallback:", type(image_fetch_error).__name__)
+            ocr_text = self._ocr_publish_image(media_url, source_image_bytes)
             publish_hit = self._find_publish_filter_hit(ocr_text)
         if publish_hit:
             source = "الوصف" if self._find_publish_filter_hit(desc) else "الصورة"
@@ -30402,11 +33088,11 @@ class TalkinBot:
         reaction_codes={kind: base_code for kind in ("like", "love", "dislike", "comment", "report")}
         self.reaction_targets[base_code]={
             "publisher": sender, "kind": "image",
-            "description": desc or "منشور صورة", "created_at": time.time(),
+            "description": desc or "منشور صورة", "room": source_room or room, "created_at": time.time(),
         }
         caption=_message_template(
             "publish", "broadcast",
-            "🖼️ منشور صورة\n👤 {publisher}\n📝 {description}\n━━━━━━━━━━━━━\n👍 lk@{like}\n❤️ lv@{love}\n👎 dl@{dislike}\n💬 cm@{comment} msg\n🚨 report@{report} msg",
+            "🖼️ منشور صورة\n👤 {publisher}\n📝 {description}\n━━━━━━━━━━━━━\n👍 إعجاب lk@{like}\n❤️ أحببت lv@{love}\n👎 عدم إعجاب dl@{dislike}\n💬 تعليق cm@{comment} msg\n🚨 بلاغ report@{report} msg",
             publisher=_name_for_chat_text(sender), description=desc or "بدون وصف",
             source_label=source_room, code=base_code,
             like=reaction_codes["like"], love=reaction_codes["love"], dislike=reaction_codes["dislike"],
@@ -30421,7 +33107,7 @@ class TalkinBot:
             publisher_photo = self.user_photos.get(publisher_key, "")
             if not publisher_photo:
                 publisher_photo = self._lookup_profile_photo(sender)
-            card = render_publish_card(media_url, sender, publisher_photo)
+            card = render_publish_card(media_url, sender, publisher_photo, source_image_bytes=source_image_bytes)
             base = _public_base_url()
             if base:
                 publish_url = f"{base}/publish/{card.name}"
@@ -30433,7 +33119,7 @@ class TalkinBot:
 
         ok=0
         errors=[]
-        room_delay=max(0.02, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.08") or 0.08))
+        room_delay=max(0.08, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.12") or 0.12))
         with self._room_bulk_lock:
             for room_index, target in enumerate(rooms):
                 try:
@@ -30441,7 +33127,7 @@ class TalkinBot:
                     if media_result is False:
                         errors.append((target, "تم رفض حزمة الصورة أو تجاوزت الحد المسموح"))
                         continue
-                    self.send_room_text(target,caption)
+                    self.send_room_text(target,self._localize_reaction_caption(caption, target))
                     ok+=1
                 except Exception as e:
                     errors.append((target,str(e)))
@@ -30675,7 +33361,7 @@ class TalkinBot:
             if room and all(_norm_room(r) != _norm_room(room) for r in rooms):
                 rooms.append(room)
             sent, failed = 0, 0
-            delay = max(0.02, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.08") or 0.08))
+            delay = max(0.08, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.12") or 0.12))
             bulk_lock = getattr(self, "_room_bulk_lock", None)
             if bulk_lock is None:
                 bulk_lock = threading.RLock()
@@ -30687,7 +33373,7 @@ class TalkinBot:
                         if self.send_room_media(target_room, media, "image") is False:
                             failed += 1
                         else:
-                            self.send_room_text(target_room, caption)
+                            self.send_room_text(target_room, self._localize_reaction_caption(caption, target_room))
                             sent += 1
                     except Exception as exc:
                         failed += 1
@@ -30751,7 +33437,7 @@ class TalkinBot:
                     self.send_private_text(sender, "❌ تعذر إكمال نشر الصورة. أعد المحاولة بعد التحقق من اتصال البوت.")
                 except Exception:
                     pass
-        threading.Thread(target=worker, name="publish-image-worker", daemon=True).start()
+        self._publish_executor.submit(worker)
         return True
 
     def _try_publish_pending_media(self, room, media_url, candidates=()):
@@ -30836,10 +33522,61 @@ class TalkinBot:
         self.log("[JOINLEAVE] ignored automatic member restore after ban:", room, username)
         return False
 
+    def _reaction_controls_text(self, code, english=False, include_repost=False):
+        """Localized reaction instructions for Talkin rooms."""
+        if english:
+            lines = [f"👍 Like lk@{code}", f"❤️ Love lv@{code}",
+                     f"👎 Dislike dl@{code}", f"💬 Comment cm@{code} msg",
+                     f"🚨 Report report@{code} msg"]
+            if include_repost:
+                lines.append(f"🔁 Repost x@{code}")
+        else:
+            lines = [f"👍 إعجاب lk@{code}", f"❤️ أحببت lv@{code}",
+                     f"👎 عدم إعجاب dl@{code}", f"💬 تعليق cm@{code} msg",
+                     f"🚨 بلاغ report@{code} msg"]
+            if include_repost:
+                lines.append(f"🔁 إعادة نشر x@{code}")
+        return "\n".join(lines)
+
+    def _localize_reaction_caption(self, caption, room):
+        """Translate only reaction controls for the destination room language."""
+        text = str(caption or "")
+        english = self._configured_room_language(room) == "en"
+        pairs = (
+            [("👍 إعجاب", "👍 Like"), ("❤️ أحببت", "❤️ Love"),
+             ("👎 عدم إعجاب", "👎 Dislike"), ("💬 تعليق", "💬 Comment"),
+             ("🚨 بلاغ", "🚨 Report"), (" نص", " msg")]
+            if english else
+            [("👍 Like", "👍 إعجاب"), ("❤️ Love", "❤️ أحببت"),
+             ("👎 Dislike", "👎 عدم إعجاب"), ("💬 Comment", "💬 تعليق"),
+             ("🚨 Report", "🚨 بلاغ")]
+        )
+        for old, new in pairs:
+            text = text.replace(old, new)
+        return text
+
+    def _latest_reaction_target(self, room):
+        """Return the newest unexpired post in this room (or newest known post)."""
+        targets = getattr(self, "reaction_targets", {})
+        if not isinstance(targets, dict):
+            return None, None
+        now = time.time()
+        valid = [(str(code).lower(), info) for code, info in list(targets.items())
+                 if isinstance(info, dict) and now - float(info.get("created_at", 0) or 0) <= 86400]
+        room_key = str(room or "").strip().casefold()
+        room_matches = [(code, info) for code, info in valid
+                        if str(info.get("room") or "").strip().casefold() == room_key and room_key]
+        candidates = room_matches or valid
+        if not candidates:
+            return None, None
+        return max(candidates, key=lambda item: float(item[1].get("created_at", 0) or 0))
+
     def _handle_reaction_command(self, room, command, sender):
-        """Route reactions privately and acknowledge them in the originating room."""
+        """Accept coded and natural-language reactions in Arabic and English."""
         value = str(command or "").strip()
-        repost = re.fullmatch(r"x@([A-Za-z0-9]{4})", value, re.I)
+        if not value:
+            return False
+        repost = re.fullmatch(r"(?:x|repost)@([A-Za-z0-9]{4})", value, re.I)
         if repost:
             code = repost.group(1).lower()
             info = getattr(self, "reaction_targets", {}).get(code)
@@ -30852,37 +33589,78 @@ class TalkinBot:
             if repost_media_type not in {"image", "video"}:
                 repost_media_type = "image"
             if not media_url or self.send_room_media(room, media_url, repost_media_type) is False:
-                self.send_room_text(room, "تعذر إعادة نشر هذا المنشور الآن.")
+                english = self._configured_room_language(room) == "en"
+                self.send_room_text(room, "Could not repost this post right now." if english else "تعذر إعادة نشر هذا المنشور الآن.")
                 return True
             original = str(info.get("caption") or "")
-            original = re.sub(r"\n🔁 أعاد النشر:.*$", "", original, flags=re.S)
-            self.send_room_text(room, original + f"\n🔁 أعاد النشر: @{str(sender or '').lstrip('@')}")
+            original = re.sub(r"\n(?:🔁 أعاد النشر:|🔁 Reposted by:).*?$", "", original, flags=re.S)
+            english = self._configured_room_language(room) == "en"
+            suffix = f"\n🔁 Reposted by: @{str(sender or '').lstrip('@')}" if english else f"\n🔁 أعاد النشر: @{str(sender or '').lstrip('@')}"
+            self.send_room_text(room, original + suffix)
             return True
-        reaction = re.fullmatch(r"(lk|lv|dl|cm|report)@([A-Za-z0-9]{4})(?:\s+(.*))?", value, re.I)
-        if not reaction:
-            return False
-        action, code = reaction.group(1).lower(), reaction.group(2).lower()
-        extra = (reaction.group(3) or "").strip()
+
+        # Explicit short codes remain fully backward-compatible.
+        coded = re.fullmatch(r"(lk|lv|dl|cm|report)@([A-Za-z0-9]{4})(?:\s+(.*))?", value, re.I)
+        if coded:
+            action, code = coded.group(1).lower(), coded.group(2).lower()
+            extra = (coded.group(3) or "").strip()
+        else:
+            # Natural commands may omit the post code; they then target the
+            # latest publication in the current room.
+            natural_value = value.translate(str.maketrans({"إ":"ا", "أ":"ا", "آ":"ا", "ى":"ي"}))
+            natural_value = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", natural_value)
+            natural = re.fullmatch(
+                r"(like|liked|love|loved|dislike|unlike|comment|report|\u0627\u0639\u062c\u0627\u0628|\u0627\u0639\u062c\u0628|\u0644\u0627\u064a\u0643|\u0644\u0627\u064a\u0643\u0627\u062a|\u0627\u062d\u0628\u0628\u062a|\u062d\u0628|\u0639\u062f\u0645\s+\u0627\u0639\u062c\u0627\u0628|\u0639\u062f\u0645\s+\u0627\u0644\u0627\u0639\u062c\u0627\u0628|\u062a\u0639\u0644\u064a\u0642(?:\s+\u0627\u0644\u0631\u0633\u0627\u0644\u0647)?|\u0628\u0644\u0627\u063a(?:\s+\u0627\u0644\u0631\u0633\u0627\u0644\u0647)?)(?:@([A-Za-z0-9]{4}))?(?:\s+(.*))?",
+                natural_value, re.I)
+            if not natural:
+                return False
+            word = re.sub(r"\s+", " ", natural.group(1).strip().casefold())
+            aliases = {
+                "like":"lk", "liked":"lk", "اعجاب":"lk", "لايك":"lk", "لايكات":"lk",
+                "love":"lv", "loved":"lv", "احببت":"lv", "حب":"lv",
+                "dislike":"dl", "unlike":"dl", "عدم اعجاب":"dl", "عدم الاعجاب":"dl",
+                "comment":"cm", "تعليق":"cm", "تعليق الرساله":"cm",
+                "report":"report", "بلاغ":"report", "بلاغ الرساله":"report",
+            }
+            action = aliases.get(word)
+            if not action:
+                return False
+            code = (natural.group(2) or "").lower()
+            extra = (natural.group(3) or "").strip()
+            if not code:
+                code, _ = self._latest_reaction_target(room)
+                if not code:
+                    english = self._configured_room_language(room) == "en"
+                    self.send_room_text(room, "There is no recent post to react to." if english else "لا يوجد منشور حديث للتفاعل معه.")
+                    return True
+
         info = getattr(self, "reaction_targets", {}).get(code)
         if not isinstance(info, dict) or time.time() - float(info.get("created_at", 0) or 0) > 86400:
-            return False
+            english = self._configured_room_language(room) == "en"
+            self.send_room_text(room, "This post code is invalid or expired." if english else "رمز المنشور غير صالح أو انتهت صلاحيته.")
+            return True
         publisher = str(info.get("publisher") or "").strip()
         source_kind = str(info.get("kind") or "").lower()
         source_desc = str(info.get("description") or info.get("title") or "").strip()
-        labels = {"lk": "👍 إعجاب", "lv": "❤️ حب", "dl": "👎 عدم إعجاب", "cm": "💬 تعليق", "report": "🚨 بلاغ"}
-        owner_label = "صاحب الأغنية" if source_kind == "music" else "ناشر الصورة"
-        notice = f"{labels[action]} على المحتوى المنشور\n🆔 الرمز: {code}\n👤 المتفاعل: {sender}\n📌 {owner_label}: {publisher}"
-        if source_desc: notice += f"\n📝 المحتوى: {source_desc}"
-        if extra: notice += f"\n💬 رسالة التفاعل: {extra}"
-        notice += f"\n🏠 الغرفة: {room}"
         english_room = self._configured_room_language(room) == "en"
-        room_ack = ({"lk": "You liked the post", "dl": "You disliked the post", "lv": "You loved the post", "report": "Report sent", "cm": "Your comment was sent"}[action]
+        labels = ({"lk":"👍 Like", "lv":"❤️ Love", "dl":"👎 Dislike", "cm":"💬 Comment", "report":"🚨 Report"}
+                  if english_room else
+                  {"lk":"👍 إعجاب", "lv":"❤️ أحببت", "dl":"👎 عدم إعجاب", "cm":"💬 تعليق", "report":"🚨 بلاغ"})
+        owner_label = ("song publisher" if source_kind == "music" else "post publisher") if english_room else ("صاحب الأغنية" if source_kind == "music" else "ناشر المنشور")
+        notice = f"{labels[action]}\n🆔 Code: {code}\n👤 From: {sender}\n📌 {owner_label}: {publisher}" if english_room else f"{labels[action]} على المحتوى المنشور\n🆔 الرمز: {code}\n👤 المتفاعل: {sender}\n📌 {owner_label}: {publisher}"
+        if source_desc:
+            notice += (f"\n📝 Content: {source_desc}" if english_room else f"\n📝 المحتوى: {source_desc}")
+        if extra:
+            notice += (f"\n💬 Message: {extra}" if english_room else f"\n💬 رسالة التفاعل: {extra}")
+        notice += (f"\n🏠 Room: {room}" if english_room else f"\n🏠 الغرفة: {room}")
+        room_ack = ({"lk":"You liked the post", "dl":"You disliked the post", "lv":"You loved the post", "report":"Report sent", "cm":"Your comment was sent"}[action]
                     if english_room else
-                    {"lk": "لقد أعجبت بمنشور", "dl": "لم تعجب", "lv": "أحببت", "report": "تم إرسال البلاغ", "cm": "تم إرسال تعليقك"}[action])
+                    {"lk":"تم تسجيل إعجابك بالمنشور", "dl":"تم تسجيل عدم إعجابك", "lv":"تم تسجيل حبك للمنشور", "report":"تم إرسال البلاغ", "cm":"تم إرسال تعليقك"}[action])
         self.send_room_text(room, f"@{str(sender or '').lstrip('@')} {room_ack}")
         if action == "report":
             master = str(BOT_MASTER or "").strip()
-            if master: self.send_private_text(master, notice)
+            if master:
+                self.send_private_text(master, notice)
             return True
         if publisher:
             self.send_private_text(publisher, notice)
@@ -31074,7 +33852,7 @@ class TalkinBot:
             "description": description,
             "media_url": media_url,
             "media_type": "image",
-            "created_at": time.time(),
+            "room": room, "created_at": time.time(),
         }
         title = "🖼️ صورة شخصية بتصميم 3D" if design_kind == "portrait" else "✍️ بطاقة اسم بتصميم 3D"
         caption = (
@@ -31082,14 +33860,14 @@ class TalkinBot:
             f"👤 {_name_for_chat_text(sender)}\n"
             + (f"🏷️ {display_name}\n" if display_name else "")
             + "━━━━━━━━━━━━━\n"
-            f"👍 lk@{reaction_codes['like']}   ❤️ lv@{reaction_codes['love']}   👎 dl@{reaction_codes['dislike']}\n"
-            f"💬 cm@{reaction_codes['comment']} نص\n"
-            f"🚨 report@{reaction_codes['report']} نص"
+            f"👍 إعجاب lk@{reaction_codes['like']}   ❤️ أحببت lv@{reaction_codes['love']}   👎 عدم إعجاب dl@{reaction_codes['dislike']}\n"
+            f"💬 تعليق cm@{reaction_codes['comment']} msg\n"
+            f"🚨 بلاغ report@{reaction_codes['report']} msg"
         )
 
         ok = 0
         errors = []
-        delay = max(0.02, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.08") or 0.08))
+        delay = max(0.08, float(os.getenv("ROOM_BULK_DELAY_SECONDS", "0.12") or 0.12))
         bulk_lock = getattr(self, "_room_bulk_lock", None)
         if bulk_lock is None:
             bulk_lock = threading.Lock()
@@ -31101,7 +33879,7 @@ class TalkinBot:
                     if result is False:
                         errors.append((target, "رفض إرسال صورة التصميم"))
                     else:
-                        text_result = self.send_room_text(target, caption)
+                        text_result = self.send_room_text(target, self._localize_reaction_caption(caption, target))
                         if text_result is False:
                             errors.append((target, "تعذر إرسال أزرار التفاعل"))
                         else:
@@ -31324,52 +34102,56 @@ class TalkinBot:
             if not _is_master_name(sender):
                 self.send_room_text(room, "🔒 تغيير صورة البوت مخصص للماستر.")
                 return True
-            try:
-                assets = sorted(ASSETS_DIR.glob("bot_avatar_*.jpg")) + sorted(ASSETS_DIR.glob("bot_avatar_*.png"))
-                if not assets:
-                    raise RuntimeError("لا توجد صور bot_avatar داخل assets")
-                last = str(getattr(self, "_last_bot_avatar_asset", "") or "")
-                choices = [p for p in assets if str(p) != last] or assets
-                chosen = random.choice(choices)
-                base = _public_base_url()
-                if not base:
-                    raise RuntimeError("PUBLIC_BASE_URL غير مضبوط")
-                public_photo_url = f"{base}/assets/{quote(chosen.name)}"
-                self._verify_public_media_url(public_photo_url, "image")
-                # Match the official Android client: upload the local image
-                # first, then send the URL returned by Talkinchat.  Sending
-                # our public asset URL directly updates the profile page but
-                # does not trigger the room UserItem/avatar update.
-                photo_url = self._upload_bot_profile_photo_official(chosen)
-                action = _PROFILE_ACTION_ALIASES.get(
-                    os.getenv("BOT_PROFILE_PHOTO_ACTION", "profile_update").strip(),
-                    os.getenv("BOT_PROFILE_PHOTO_ACTION", "profile_update").strip(),
-                ) or "profile_update"
-                photo_type = os.getenv("BOT_PROFILE_PHOTO_TYPE", "photo").strip() or "photo"
-                packet = encode_query(action, type_=photo_type, value=photo_url)
-                if len(packet) > _ws_payload_limit():
-                    raise RuntimeError("حزمة تحديث الصورة تجاوزت حد WebSocket")
-                sent = self.send_query(packet)
-                if sent is False:
-                    raise RuntimeError("لم يقبل اتصال WebSocket طلب تغيير الصورة")
-                self._last_bot_avatar_asset = str(chosen)
-                self.log("[PROFILE] bot photo update request sent:", chosen.name, "action=", action, "type=", photo_type)
-                # A profile_update alone can update the profile page while
-                # room occupants keep a stale/empty UserItem avatar. Refresh
-                # the native roster in every currently connected room too.
-                refresh_queued = self._queue_bot_avatar_room_refresh(photo_url)
-                self.send_private_text(
-                    sender,
-                    "📨 أُرسل طلب تغيير صورة البوت. "
-                    + ("بدأت مزامنة قوائم الأعضاء في الغرف المتصل بها البوت؛ انتظر قليلاً ثم حدّث الغرفة." if refresh_queued
-                       else "تم تغيير طلب الصورة، لكن لم أجد غرفاً متصلة لطلب مزامنة صورتها.")
-                    + " إذا بقيت الصورة فارغة، أرسل سجل [PROFILE-PHOTO] بعد التغيير حتى نعرف هل الخادم أعاد الصورة في قائمة أعضاء الغرف."
-                )
-            except Exception as exc:
-                self.log("[PROFILE] bot photo update failed:", repr(exc))
-                self.send_private_text(sender, f"❌ تعذر إرسال طلب تغيير صورة البوت: {str(exc)[:180]}")
+            self._rotate_bot_avatar_once(notify_user=str(sender))
             return True
         return False
+
+    def _rotate_bot_avatar_once(self, notify_user=""):
+        """Same asset selection and official Talkinchat upload/update flow as master command."""
+        try:
+            assets = sorted(ASSETS_DIR.glob("bot_avatar_*.jpg")) + sorted(ASSETS_DIR.glob("bot_avatar_*.png"))
+            if not assets:
+                raise RuntimeError("لا توجد صور bot_avatar داخل assets")
+            last = str(getattr(self, "_last_bot_avatar_asset", "") or "")
+            choices = [p for p in assets if str(p) != last] or assets
+            chosen = random.choice(choices)
+            base = _public_base_url()
+            if not base:
+                raise RuntimeError("PUBLIC_BASE_URL غير مضبوط")
+            public_photo_url = f"{base}/assets/{quote(chosen.name)}"
+            self._verify_public_media_url(public_photo_url, "image")
+            photo_url = self._upload_bot_profile_photo_official(chosen)
+            configured_action = os.getenv("BOT_PROFILE_PHOTO_ACTION", "profile_update").strip()
+            action = _PROFILE_ACTION_ALIASES.get(configured_action, configured_action) or "profile_update"
+            photo_type = os.getenv("BOT_PROFILE_PHOTO_TYPE", "photo").strip() or "photo"
+            packet = encode_query(action, type_=photo_type, value=photo_url)
+            if len(packet) > _ws_payload_limit():
+                raise RuntimeError("حزمة تحديث الصورة تجاوزت حد WebSocket")
+            if self.send_query(packet) is False:
+                raise RuntimeError("لم يقبل اتصال WebSocket طلب تغيير الصورة")
+            self._last_bot_avatar_asset = str(chosen)
+            self.log("[PROFILE] bot photo update request sent:", chosen.name, "action=", action, "type=", photo_type)
+            # Manual changes may request a roster refresh; timed rotation skips
+            # the room-wide refresh to avoid a periodic burst on the socket.
+            refreshed = self._queue_bot_avatar_room_refresh(photo_url, allow_rejoin=False) if notify_user else False
+            if notify_user:
+                self.send_private_text(notify_user, "📨 أُرسل طلب تغيير صورة البوت " + ("وبدأت مزامنة الغرف." if refreshed else "؛ لا توجد غرف متصلة للمزامنة."))
+            return True
+        except Exception as exc:
+            self.log("[PROFILE] bot photo update failed:", repr(exc))
+            if notify_user:
+                self.send_private_text(notify_user, f"❌ تعذر إرسال طلب تغيير صورة البوت: {str(exc)[:180]}")
+            return False
+
+    def _bot_avatar_rotation_worker(self):
+        """Rotate the profile avatar every five minutes; does not leave/rejoin rooms."""
+        interval = max(60, int(os.getenv("BOT_AVATAR_ROTATION_SECONDS", "300") or 300))
+        self.log("[PROFILE] automatic avatar rotation enabled; interval_seconds=", interval)
+        while not self.stop_event.wait(interval):
+            if self.ws is None:
+                self.log("[PROFILE] avatar rotation deferred: WebSocket is not connected")
+                continue
+            self._rotate_bot_avatar_once()
 
     def _publish_explore_command_sync(self, room, command, sender):
         match = re.fullmatch(r"(aax2|ax2|ax1|aax|ax)@(.+)", str(command or "").strip(), re.I | re.S)
@@ -31447,18 +34229,18 @@ class TalkinBot:
                           else ("☕ Royal 3D Explore" if command_mode in {"ax1", "ax2"} else "✨ Explore"))
                 caption = (f"{prefix}\n👤 Publisher: @{str(sender or '').lstrip('@')}\n"
                            f"📝 Explore text: {text}\n🏠 Room: {room}\n━━━━━━━━━━━━\n"
-                           f"👍 lk@{code}\n❤️ lv@{code}\n👎 dl@{code}\n"
+                           f"👍 إعجاب lk@{code}\n❤️ أحببت lv@{code}\n👎 عدم إعجاب dl@{code}\n"
                            f"💬 cm@{code} msg\n🚨 report@{code} msg\n🔁 x@{code} — Repost")
             else:
                 prefix = ("🧪 معاينة القالب الملكي 3D" if command_mode == "aax2"
                           else ("☕ اكسبلور كوفي الملكي 3D" if command_mode in {"ax1", "ax2"} else "✨ اكسبلور"))
                 caption = (f"{prefix}\n👤 الناشر: @{str(sender or '').lstrip('@')}\n"
                            f"📝 نص الاكسبلور: {text}\n🏠 الغرفة: {room}\n━━━━━━━━━━━━\n"
-                           f"👍 lk@{code}\n❤️ lv@{code}\n👎 dl@{code}\n"
+                           f"👍 إعجاب lk@{code}\n❤️ أحببت lv@{code}\n👎 عدم إعجاب dl@{code}\n"
                            f"💬 cm@{code} نص\n🚨 report@{code} نص\n🔁 x@{code} — إعادة نشر")
             self.reaction_targets[code] = {"publisher": str(sender), "kind": "explore", "description": text,
                                             "media_url": media_url, "media_type": media_type,
-                                            "caption": caption, "created_at": time.time()}
+                                            "caption": caption, "room": room, "created_at": time.time()}
             # Only aax2 remains a local preview. ax1 is the new all-room command.
             if command_mode == "aax2":
                 rooms = [str(room)] if room else ([str(getattr(self, "room", ""))] if getattr(self, "room", "") else [])
@@ -31467,7 +34249,7 @@ class TalkinBot:
             delivered = 0
             for target in rooms:
                 if self.send_room_media(target, media_url, media_type) is not False:
-                    self.send_room_text(target, caption)
+                    self.send_room_text(target, self._localize_reaction_caption(caption, target))
                     delivered += 1
             confirmation = (f"✅ تمت معاينة القالب الملكي في الغرفة الحالية." if command_mode == "aax2"
                             else (f"✅ تم نشر قالب اكسبلور الملكي المتحرك في {delivered} غرفة." if command_mode in {"ax1", "ax2"}
@@ -31550,6 +34332,24 @@ class TalkinBot:
         to = str(event.get(3, ""))
         body = str(event.get(6, ""))
         room = str(event.get(13) or self.room or "").strip()
+        if LOG_ROOM_MESSAGES and event_type == "text" and body:
+            self._trace_room_connection(
+                "INBOUND_ROOM_MESSAGE",
+                room=room,
+                sender=frm or str(event.get(22, "") or event.get(17, "") or ""),
+                event_id=str(event.get(41, "") or ""),
+                body=body,
+            )
+        # Slash-prefixed Talkin system commands are hidden from ordinary chat;
+        # ignore any echoed copy instead of treating it as a user command.
+        if event_type == "text" and body.lstrip().startswith("/"):
+            return
+        if event_type == "text" and self._is_system_invite_admin_reply(
+                (event.get(2, ""), event.get(22, ""), event.get(17, "")),
+                room=room, recipient=event.get(3, ""),
+                sender_role=event.get(8, event.get("role", ""))):
+            self.log("[SYSTEM-INV] ignored platform/admin reply during hidden invite flow")
+            return
         # Talkin gateways do not all use the same event spelling for a
         # moderation removal. Convert the explicit variants to the canonical
         # role_changed/kicked path; user_left alone remains intentionally
@@ -31759,12 +34559,12 @@ class TalkinBot:
                 self._master_online_rooms.add(_norm_room(room))
                 self.master_online = True
                 self.master_last_seen = time.time()
-            # Welcome the master using the exact configured BOT_MASTER account.
+            # Use the same play-count welcome policy for every member, including
+            # BOT_MASTER: VIP-style below 150 games, level greeting at/above 150.
+            # The master is the one exception and always receives the level style.
             welcome = None
             cw = None
-            if _norm_user(username) == _norm_user(BOT_MASTER):
-                welcome = f"👑 لقد أتاكم الزعيم\n👤 {username}\n🏠 الغرفة: {room}"
-            elif username and _norm_user(username) != _norm_user(BOT_ID):
+            if username and _norm_user(username) != _norm_user(BOT_ID):
                 welcomes_enabled = bool(getattr(self, "custom_welcome_enabled", True))
                 cw = getattr(self, "custom_welcomes", {}).get(_norm_user(username)) if welcomes_enabled else None
                 welcome = _join_welcome_message(username, room, welcomes_enabled, cw)
@@ -31806,14 +34606,21 @@ class TalkinBot:
                     _norm_user(BOT_ID), _norm_user(PRIMARY_BOT_ID)
                 }
                 intentional = _norm_room(room) in getattr(self, "_intentional_leaves", set())
-                # When the packet identifies the bot as the removed account,
-                # the executor is irrelevant: admin, owner, master, or any
-                # other room manager must all lead to automatic rejoin. The
-                # actor-only packet (field 22 == bot, with another target or
-                # no target) remains ignored to avoid rejoining after a ban
-                # issued by the bot against someone else.
-                if (not intentional and (explicit_removal or
-                        (bot_is_target and actor_is_other_account))):
+                self._trace_room_connection(
+                    "BOT_ROOM_LEFT_EVENT",
+                    room=room,
+                    reason=reason_raw[:300],
+                    target=event_user_17[:120],
+                    actor=actor[:120],
+                    actor_is_other_account=actor_is_other_account,
+                    intentional=intentional,
+                )
+                # Field 17 is the affected account. If it identifies either
+                # bot identity, treat the departure as removal even when the
+                # gateway omits field 22 (the moderator/actor). Keep intentional
+                # leaves protected and do not mistake an actor-only echo for a
+                # target removal.
+                if (not intentional and (explicit_removal or bot_is_target)):
                     pending_notices = getattr(self, "_pending_kick_notices", None)
                     if not isinstance(pending_notices, set):
                         pending_notices = self._pending_kick_notices = set()
@@ -31901,7 +34708,7 @@ class TalkinBot:
             if changed_user and changed_role:
                 if changed_role in ("kicked", "outcast"):
                     self.room_users.get(room, {}).pop(changed_user, None)
-                    if _norm_user(changed_user) == _norm_user(BOT_ID):
+                    if _norm_user(changed_user) in bot_keys:
                         room_key = _norm_room(room)
                         was_connected = any(
                             _norm_room(connected).casefold() == room_key.casefold()
@@ -31993,6 +34800,11 @@ class TalkinBot:
                     }
                     if pending.get("announce_room") and room and labels.get(changed_role):
                         self.send_room_text(room, labels[changed_role])
+                    if pending.get("private_confirmation") and requester and labels.get(changed_role):
+                        self.send_private_text(
+                            requester,
+                            f"{labels[changed_role]}\n🏠 الغرفة: {pending.get('room') or room}"
+                        )
                     self.log(f"[MOD] server confirmed room={room} target=@{changed_user} role={changed_role}")
         if event_type in ("you_joined", "you_rejoined"):
             # The server's join acknowledgement is the source of truth for
@@ -32009,7 +34821,7 @@ class TalkinBot:
                 master = str(BOT_MASTER or "").strip().lstrip("@")
                 if master:
                     try:
-                        self.send_private_text(master, f"✅ تم طرد البوت فعليًا من الغرفة: {room}\n✅ عاد البوت إلى الغرفة بنجاح.")
+                        self.send_private_text(master, f"⚠️ رُصد خروج/إزالة البوت من الغرفة: {room}\n✅ عاد البوت إلى الغرفة بنجاح.\n📌 السبب التفصيلي: راجع حدث BOT_ROOM_LEFT_EVENT في السجل؛ قد لا يرسل الخادم سببًا نصيًا.")
                     except Exception as exc:
                         self.log("[ROOM] kick return notice failed:", repr(exc))
             rnorm = _norm_room(room)
@@ -32210,6 +35022,60 @@ class TalkinBot:
             if target and message_text:
                 self._deliver_user_private_message(frm, target, message_text)
                 return
+
+        # Room invitation shortcut:
+        #   دعوه username / دعوة username
+        # Publish the platform's native /inv@username command in this room,
+        # then send the invited user a private note naming the inviter and room.
+        m_room_invite_note = re.fullmatch(
+            r"(?:دعوه|دعوة)\\s+@?([^\\s@]+)", body.strip(), re.I
+        )
+        if m_room_invite_note:
+            invite_target = m_room_invite_note.group(1).strip().lstrip("@")
+            invite_room = str(room or "").strip()
+            invite_sender = str(username or frm or "").strip().lstrip("@")
+            if not invite_room:
+                return
+            if not invite_target or not invite_sender:
+                self.send_room_text(invite_room, "❌ الصيغة: دعوه اسم_المستخدم")
+                return
+            if invite_target.casefold() == invite_sender.casefold():
+                self.send_room_text(invite_room, "⚠️ لا يمكنك دعوة نفسك.")
+                return
+            if not getattr(self, "invites_enabled", True):
+                self.send_room_text(invite_room, "🛑 الدعوات متوقفة حالياً.")
+                return
+            try:
+                room_command_sent = self.send_room_text(
+                    invite_room, f"/inv@{invite_target}"
+                )
+                private_note_sent = self.send_private_text(
+                    invite_target,
+                    f"📩 يدعوك @{invite_sender} للانضمام إلى غرفة {invite_room}."
+                )
+                if room_command_sent is False or private_note_sent is False:
+                    self.log(
+                        "[INVITE-NOTE] partial delivery:",
+                        "room=", invite_room,
+                        "target=", invite_target,
+                        "room_command=", room_command_sent,
+                        "private_note=", private_note_sent,
+                    )
+            except Exception as exc:
+                self.log(
+                    "[INVITE-NOTE] delivery failed:",
+                    "room=", invite_room,
+                    "target=", invite_target,
+                    repr(exc),
+                )
+                try:
+                    self.send_room_text(
+                        invite_room,
+                        f"❌ تعذر إكمال دعوة @{invite_target}؛ راجع اتصال البوت."
+                    )
+                except Exception:
+                    pass
+            return
 
         # Personal bot ban: silently ignore subsequent traffic except for a
         # rate-limited acknowledgement. This is deliberately not a room ban.
@@ -32490,31 +35356,30 @@ class TalkinBot:
                 command = body.replace(".تشغيل ", ".sa ", 1) if not is_room_broadcast else body.replace("بث ", ".sa ", 1)
             # بث means broadcast to every room connected to this bot;
             # .تشغيل remains local to the room where it was requested.
-            if self.handle_music_command(
-                    room, command, frm,
-                    # .تشغيل = this room only.
-                    # بث = explicit global/live broadcast.
+            if self.handle_lavalink_music_command(
+                    room, command.split(" ", 1)[1] if " " in command else "", frm,
+                    mode="live" if is_room_broadcast else "room",
                     broadcast_all=is_room_broadcast,
                     with_reactions=False,
-                    room_output=True,
-                    live_stream=is_room_broadcast):
+                    room_output=True):
                 if not getattr(self, "_replaying_bot_action", False):
                     self._remember_bot_action(room, body, frm, is_private=False)
                 return
-        youtube_test = re.fullmatch(r"\.aa\s*(.+)", body.strip(), re.I)
-        if youtube_test:
-            if not is_verified:
-                self.send_room_text(room, f"🔒 @{frm} غير موثّق لاختبار تشغيل الأغاني.\n{_verification_notice()}")
-                return
-            if self.handle_youtube_test_command(room, youtube_test.group(1), frm):
-                if not getattr(self, "_replaying_bot_action", False):
-                    self._remember_bot_action(room, body, frm, is_private=False)
-                return
-        if body.strip().lower().startswith(".sa "):
+        if re.fullmatch(r"(?:حدث\s+كوكيز|تحديث\s+كوكيز|refresh\s+cookies)", body.strip(), re.I):
+            self.handle_youtube_cookie_update_command(room, frm, is_private=False)
+            return
+        if re.fullmatch(r"(?:فحص\s+كوكيز|فحص\s+كوكيز\s+يوتيوب|check\s+cookies)", body.strip(), re.I):
+            self.handle_youtube_cookie_check_command(room, frm, is_private=False)
+            return
+        music_alias = re.fullmatch(r"(?:\.sa|\.aa|\.aax)\s+(.+)", body.strip(), re.I | re.S)
+        if music_alias:
             if not is_verified:
                 self.send_room_text(room, f"🔒 @{frm} غير موثّق لاستخدام الأغاني.\n{_verification_notice()}")
                 return
-            if self.handle_music_command(room, body, frm, broadcast_all=True, with_reactions=True):
+            if self.handle_lavalink_music_command(
+                    room, music_alias.group(1).strip(), frm,
+                    mode="room", broadcast_all=True, with_reactions=True,
+                    room_output=True):
                 if not getattr(self, "_replaying_bot_action", False):
                     self._remember_bot_action(room, body, frm, is_private=False)
                 return
@@ -32858,6 +35723,47 @@ class TalkinBot:
             }
             result_type = str(result.get("type") or "").strip()
             result_room = str(result.get("value") or "").strip()
+            room_admin_result = result.get("room_admin")
+            result_users = result.get("users")
+            if room_admin_result is not None or result_users is not None:
+                room_admin_keys = sorted(str(key) for key in room_admin_result.keys())[:30] if isinstance(room_admin_result, dict) else []
+                user_count = len(result_users) if isinstance(result_users, (list, tuple)) else None
+                self._trace_room_connection(
+                    "INBOUND_ROOM_ADMIN_REPLY",
+                    result_type=result_type,
+                    room=str(result.get("_occupants_room") or result.get("room") or result_room or ""),
+                    user_count=user_count,
+                    room_admin_keys=room_admin_keys,
+                    payload_bytes=len(message) if isinstance(message, (bytes, bytearray)) else 0,
+                )
+            if result_type in join_result_types:
+                self._trace_room_connection(
+                    "INBOUND_JOIN_RESULT",
+                    result_type=result_type,
+                    room=result_room,
+                    uid=str(result.get("uid") or "")[:100],
+                )
+            room_event = result.get("room_event")
+            if isinstance(room_event, dict):
+                event_type = str(room_event.get(1, "") or "")
+                event_room = str(room_event.get(13, "") or "")
+                event_users = [
+                    str(room_event.get(key, "") or "")
+                    for key in (2, 17, 22, 41)
+                    if str(room_event.get(key, "") or "").strip()
+                ]
+                if event_type in {
+                    "you_left", "you_joined", "user_left", "user_joined",
+                    "role_changed", "kicked", "user_kicked", "member_kicked",
+                    "room_kicked", "removed", "member_removed",
+                }:
+                    self._trace_room_connection(
+                        "INBOUND_ROOM_MEMBERSHIP_EVENT",
+                        event_type=event_type,
+                        room=event_room,
+                        user_fields=event_users[:6],
+                        role=str(room_event.get(8, room_event.get(31, "")) or "")[:80],
+                    )
 
             # Some TalkinChat server versions return a join failure without
             # putting the room name in ResultMessage.value.  In that case the
@@ -32987,6 +35893,11 @@ class TalkinBot:
                 try:
                     frm = str(cm.get(3, "") or "").strip()
                     body = str(cm.get(5, "") or "").strip()
+                    if body and self._is_system_invite_admin_reply(
+                            (frm, cm.get(22, ""), cm.get("username", ""), cm.get("sender", "")),
+                            room="", recipient=cm.get(4, "") or cm.get(13, "")):
+                        self.log("[SYSTEM-INV] ignored private platform/admin reply during hidden invite flow")
+                        return
                     private_username = str(
                         cm.get(22, "") or cm.get("username", "") or cm.get("sender", "") or ""
                     ).strip()
@@ -33157,22 +36068,29 @@ class TalkinBot:
                             command = ".sa " + re.split(r"\s+", body.strip(), maxsplit=1)[1]
                         else:
                             command = body.replace(".تشغيل ", ".sa ", 1) if not is_room_broadcast else body.replace("بث ", ".sa ", 1)
-                        if self.handle_music_command(
-                                self.room, command, frm,
+                        music_query = command.split(" ", 1)[1] if " " in command else ""
+                        if self.handle_lavalink_music_command(
+                                self.room, music_query, frm,
+                                mode="live" if is_room_broadcast else "room",
                                 broadcast_all=not is_room_broadcast,
                                 with_reactions=False,
-                                room_output=not is_room_broadcast,
-                                live_stream=is_room_broadcast):
+                                room_output=not is_room_broadcast):
                             return
-                    youtube_test = re.fullmatch(r"\.aa\s*(.+)", body.strip(), re.I)
-                    if youtube_test:
+                    if re.fullmatch(r"(?:حدث\s+كوكيز|تحديث\s+كوكيز|refresh\s+cookies)", body.strip(), re.I):
+                        self.handle_youtube_cookie_update_command(self.room, frm, is_private=True)
+                        return
+                    if re.fullmatch(r"(?:فحص\s+كوكيز|فحص\s+كوكيز\s+يوتيوب|check\s+cookies)", body.strip(), re.I):
+                        self.handle_youtube_cookie_check_command(self.room, frm, is_private=True)
+                        return
+                    music_alias = re.fullmatch(r"(?:\.sa|\.aa|\.aax)\s+(.+)", body.strip(), re.I | re.S)
+                    if music_alias:
                         if not private_is_verified:
-                            self.send_private_text(frm, f"🔒 @{frm} غير موثّق لاختبار تشغيل الأغاني.\n{_verification_notice()}")
+                            self.send_private_text(frm, f"🔒 @{frm} غير موثّق لاستخدام الأغاني.\n{_verification_notice()}")
                             return
-                        if self.handle_youtube_test_command(self.room, youtube_test.group(1), frm):
-                            return
-                    if body.strip().lower().startswith(".sa "):
-                        if self.handle_music_command(self.room, body, frm, broadcast_all=True, with_reactions=True):
+                        if self.handle_lavalink_music_command(
+                                self.room, music_alias.group(1).strip(), frm,
+                                mode="room", broadcast_all=True, with_reactions=True,
+                                room_output=True):
                             return
                     m_custom_gift = re.fullmatch(r"sav@([^@\s]+)", body.strip(), re.I)
                     if m_custom_gift:
@@ -33191,6 +36109,41 @@ class TalkinBot:
                     if body and private_is_verified and self._run_game_command_async(self.room, body, private_command_sender):
                         return
                     if _is_master_name(frm) and body:
+                        # Cross-room role assignment from the bot's private chat:
+                        # o@room@username -> owner, a@room@username -> admin, m@room@username -> member.
+                        # Only the primary deployment master/full masters may use it.
+                        cross_room_role = re.fullmatch(r"([oam])@([^@]+)@(.+)", body.strip(), re.I | re.S)
+                        if cross_room_role:
+                            if not _is_primary_master(frm):
+                                self.send_private_text(frm, "🔒 هذا الأمر متاح للماستر الأساسي فقط.")
+                                return
+                            role_command, target_room, target_user = cross_room_role.groups()
+                            role_command = role_command.casefold()
+                            target_room = target_room.strip()
+                            target_user = target_user.strip().lstrip("@")
+                            if not target_room or not target_user:
+                                self.send_private_text(frm, "❌ الصيغة: o@اسم الغرفة@اسم المستخدم أو a@اسم الغرفة@اسم المستخدم أو m@اسم الغرفة@اسم المستخدم")
+                                return
+                            operation = {"o": "owner", "a": "admin", "m": "member"}[role_command]
+                            role_label = {"owner": "أونر", "admin": "مشرف", "member": "عضو"}[operation]
+                            try:
+                                sent = self.request_admin_action(
+                                    target_room, target_user, operation, frm,
+                                    announce_room=False, private_confirmation=True,
+                                )
+                                if sent:
+                                    self.send_private_text(
+                                        frm,
+                                        f"⏳ أُرسل طلب تغيير رتبة @{target_user} إلى {role_label}.\n"
+                                        f"🏠 الغرفة: {target_room}\n"
+                                        "بانتظار تأكيد الخادم؛ سأبلغك بالنتيجة في الخاص."
+                                    )
+                                else:
+                                    self.send_private_text(frm, f"❌ تعذر إرسال طلب تغيير رتبة @{target_user} في الغرفة {target_room}.")
+                            except Exception as exc:
+                                self.log("[MOD] cross-room role command failed:", repr(exc))
+                                self.send_private_text(frm, f"❌ تعذر تنفيذ الأمر: {exc}")
+                            return
                         # Reuse room command handling with the command-context room.
                         ctx_room = self.room
                         parts = body.split(None, 1)
@@ -33306,6 +36259,12 @@ class TalkinBot:
     def _reset_room_connection_state(self):
         """Discard acknowledgements and delayed join workers from an old socket."""
         self._connection_generation = int(getattr(self, "_connection_generation", 0)) + 1
+        previously_connected = sorted(str(room) for room in getattr(self, "connected_rooms", set()))
+        self._trace_room_connection(
+            "ROOM_SESSION_RESET",
+            generation=self._connection_generation,
+            rooms_lost_from_session=previously_connected,
+        )
         getattr(self, "connected_rooms", set()).clear()
         pending = getattr(self, "_pending_room_joins", {})
         for item in list(pending.values()):
@@ -33338,6 +36297,166 @@ class TalkinBot:
             name="backup-before-reconnect",
         ).start()
         self.log("[WS] closed:", code, msg)
+
+    def handle_youtube_cookie_update_command(self, room, requester, is_private=False):
+        """Replace the stored YouTube cookie jar from the two current Altare variables."""
+        if not (_is_master_name(requester) or _is_primary_master(requester)):
+            reply = self.send_private_text if is_private else self.send_room_text
+            target = requester if is_private else room
+            reply(target, "🔒 هذا الأمر مخصص للماستر.")
+            return True
+
+        reply = self.send_private_text if is_private else self.send_room_text
+        target = requester if is_private else room
+        reply(target, "🔄 جارٍ تحديث كوكيز YouTube من متغيرات Altare...")
+
+        def worker():
+            global YOUTUBE_COOKIE_FILE
+            try:
+                # Refresh from current process environment; restart the bot after
+                # editing Altare variables so the process receives their new values.
+                cookie_path, count, source = _refresh_youtube_cookie_files()
+                if not Path(cookie_path).is_file() or count < 1:
+                    raise ValueError("No valid cookie rows")
+                result = (
+                    "✅ تم تحديث كوكيز YouTube بنجاح.\\n"
+                    f"📄 تم حفظ {count} سجل كوكيز في {len(YOUTUBE_COOKIE_FILES)} ملف/ملفات حساب منفصلة.\\n"
+                    "🔐 تُحفظ الملفات بصلاحيات خاصة، ويتناوب البوت بينها للطلبات الجديدة."
+                )
+                status = "updated"
+            except Exception as exc:
+                result = (
+                    "❌ لم يتم تحديث الكوكيز؛ احتفظ البوت بالملف السابق دون حذفه.\\n"
+                    "تأكد من ضبط YOUTUBE_COOKIES و/أو YOUTUBE_COOKIES_2 بصيغة Netscape ثم أعد تشغيل البوت.\\n"
+                    "السبب: " + (str(exc)[:240] if isinstance(exc, ValueError) else type(exc).__name__)
+                )
+                status = "update_failed"
+            self.log("[YOUTUBE_COOKIES] update=" + status)
+            try:
+                reply(target, "🧾 تحديث كوكيز YouTube\\n" + result)
+            except Exception as exc:
+                self.log("[YOUTUBE_COOKIES] update report failed:", type(exc).__name__)
+
+        threading.Thread(target=worker, name="youtube-cookie-update", daemon=True).start()
+        return True
+
+    def handle_youtube_cookie_check_command(self, room, requester, is_private=False):
+        """Run an on-demand YouTube cookie check and reply with a short status."""
+        if not (_is_master_name(requester) or _is_primary_master(requester)):
+            reply = self.send_private_text if is_private else self.send_room_text
+            target = requester if is_private else room
+            reply(target, "🔒 هذا الأمر مخصص للماستر.")
+            return True
+
+        reply = self.send_private_text if is_private else self.send_room_text
+        target = requester if is_private else room
+        reply(target, "🔎 جارٍ فحص كوكيز YouTube...")
+
+        def worker():
+            try:
+                _refresh_youtube_cookie_files()
+            except Exception as refresh_exc:
+                self.log("[YOUTUBE_COOKIES] manual refresh=" + type(refresh_exc).__name__)
+            available_cookie_paths = [str(p) for p in (YOUTUBE_COOKIE_FILES or [YOUTUBE_COOKIE_FILE]) if p and Path(p).is_file()]
+            cookie_path = available_cookie_paths[0] if available_cookie_paths else ""
+            if not cookie_path:
+                result = "❌ كوكيز YouTube غير موجودة. تأكد من ضبط YOUTUBE_COOKIES أو YOUTUBE_COOKIES_2 في متغيرات Altare."
+                status = "missing"
+            else:
+                try:
+                    raw = Path(cookie_path).read_text(encoding="utf-8-sig", errors="replace")
+                    lines = [line for line in raw.splitlines()
+                             if line.strip() and not line.lstrip().startswith("#")]
+                    # Netscape exports normally use tabs, but accept any whitespace
+                    # separator and CRLF/LF line endings. Never log cookie values.
+                    valid_shape = (
+                        raw.lstrip().startswith("# Netscape HTTP Cookie File")
+                        and any(len(line.split()) >= 7 for line in lines)
+                    )
+                    if not valid_shape:
+                        result = "❌ ملف الكوكيز موجود لكن تنسيقه غير صحيح. أعد نسخ Netscape Cookies كاملة إلى YOUTUBE_COOKIES."
+                        status = "invalid_format"
+                    else:
+                        result = (
+                            "✅ ملف الكوكيز موجود وتنسيقه Netscape سليم.\n"
+                            f"📁 عدد ملفات الحسابات المجهزة: {len(available_cookie_paths)}.\n"
+                            "ℹ️ لا ينفذ هذا الفحص اتصالًا تجريبيًا؛ صلاحية YouTube تُختبر عند طلب أغنية فعلية."
+                        )
+                        status = "format_ok"
+                except Exception as exc:
+                    result = "❌ تعذر قراءة ملف الكوكيز. السبب: " + type(exc).__name__
+                    status = "read_error"
+
+            self.log("[YOUTUBE_COOKIES] manual_check=" + status)
+            try:
+                reply(target, "🧪 نتيجة فحص كوكيز YouTube\n" + result)
+            except Exception as exc:
+                self.log("[YOUTUBE_COOKIES] manual report failed:", type(exc).__name__)
+
+        threading.Thread(target=worker, name="youtube-cookie-manual-check", daemon=True).start()
+        return True
+
+    def _start_youtube_cookie_health_check(self):
+        """Check YouTube cookie configuration once per process without delaying startup."""
+        if getattr(self, "_youtube_cookie_check_started", False):
+            return
+        self._youtube_cookie_check_started = True
+        master = str(BOT_MASTER or "").strip()
+        if not master:
+            self.log("[YOUTUBE_COOKIES] health check skipped: BOT_MASTER is not configured")
+            return
+
+        def worker():
+            # Re-read Altare environment and local .env at check time too. This
+            # avoids a stale empty in-memory list from masking configured jars.
+            try:
+                _refresh_youtube_cookie_files()
+            except Exception as refresh_exc:
+                self.log("[YOUTUBE_COOKIES] health refresh=" + type(refresh_exc).__name__)
+            cookie_paths = [str(p) for p in (YOUTUBE_COOKIE_FILES or [YOUTUBE_COOKIE_FILE]) if p and Path(p).is_file()]
+            cookie_path = cookie_paths[0] if cookie_paths else ""
+            if not cookie_path:
+                report = "⚠️ فحص كوكيز YouTube\n❌ لم يتم العثور على ملف كوكيز صالح. تأكد من ضبط YOUTUBE_COOKIES أو YOUTUBE_COOKIES_2 في Altare."
+                self.log("[YOUTUBE_COOKIES] health=missing")
+                try:
+                    self.send_private_text(master, report)
+                except Exception as exc:
+                    self.log("[YOUTUBE_COOKIES] master report failed:", type(exc).__name__)
+                return
+
+            try:
+                raw = Path(cookie_path).read_text(encoding="utf-8-sig", errors="replace")
+                lines = [
+                    line for line in raw.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")
+                    or line.lstrip().startswith("#HttpOnly_")
+                ]
+                # Be tolerant of tabs, spaces, CRLF and UTF-8 BOM in exported files.
+                valid_shape = raw.lstrip().startswith("# Netscape HTTP Cookie File") and any(len(line.split()) >= 7 for line in lines)
+                if not valid_shape:
+                    report = "⚠️ فحص كوكيز YouTube\n❌ الملف موجود لكن تنسيقه ليس Netscape Cookies المتوقع. أعد نسخ الكوكيز كاملة إلى YOUTUBE_COOKIES."
+                    self.log("[YOUTUBE_COOKIES] health=invalid_format")
+                    self.send_private_text(master, report)
+                    return
+            except Exception as exc:
+                self.log("[YOUTUBE_COOKIES] health=read_error type=" + type(exc).__name__)
+                self.send_private_text(master, "⚠️ فحص كوكيز YouTube\n❌ تعذر قراءة ملف الكوكيز من التخزين.")
+                return
+
+            report = (
+                "✅ فحص كوكيز YouTube\n"
+                "✅ ملف الكوكيز موجود وتنسيقه Netscape سليم.\n"
+                f"📁 عدد ملفات الحسابات: {len(cookie_paths)}.\n"
+                "ℹ️ تم تجاوز اختبار الاتصال التجريبي حتى لا يؤخر التشغيل؛ صلاحية الاتصال تُختبر عند تشغيل أغنية فعلية."
+            )
+            status = "format_ok"
+            self.log("[YOUTUBE_COOKIES] health=" + status)
+            try:
+                self.send_private_text(master, report)
+            except Exception as exc:
+                self.log("[YOUTUBE_COOKIES] master report failed:", type(exc).__name__)
+
+        threading.Thread(target=worker, name="youtube-cookie-health", daemon=True).start()
 
     def bootstrap_after_connect(self):
         """Wait briefly for the server bootstrap, then request the room lists."""
@@ -33414,14 +36533,28 @@ class TalkinBot:
             elif kind == "ping":
                 continue
             elif kind == "close":
+                self._trace_room_connection(
+                    "WEBSOCKET_CLOSE_FRAME",
+                    phase="bootstrap_room_lists",
+                    close_frame=str(message)[:1000],
+                    last_room=str(self.room or ""),
+                )
                 raise ConnectionError(f"WebSocket closed during room-list bootstrap: {message}")
 
         # Startup/reconnect room policy:
-        # OFF = only the configured GROUP_TO_JOIN/FIRST_ROOM.
-        # ON  = all rooms saved in tracked_rooms.json plus GROUP_TO_JOIN.
+        # STARTUP_JOIN_ENABLED=0 disables all automatic joins.
+        # Otherwise AUTO_JOIN_ALL_ROOMS=0 selects GROUP_TO_JOIN/FIRST_ROOM only;
+        # AUTO_JOIN_ALL_ROOMS=1 restores all saved rooms plus the selected room.
         # Manual `.دخول غرفي` is independent and always joins the saved list.
-        if MASTER_SERVICE_ENABLED:
+        if MASTER_SERVICE_ENABLED or not STARTUP_JOIN_ENABLED:
             rooms_to_restore = set()
+        elif not AUTO_JOIN_ALL_ROOMS:
+            selected_room = str(self.room or "").strip()
+            rooms_to_restore = (
+                {selected_room}
+                if selected_room and _norm_room(selected_room) not in getattr(self, "blocked_rooms", set())
+                else set()
+            )
         else:
             # tracked_rooms.json is the authoritative startup source. The
             # in-memory known_rooms set may be a truncated/stale view after a
@@ -33445,6 +36578,10 @@ class TalkinBot:
         # Start a fresh live-room view for this WebSocket session.
         self._reset_room_connection_state()
         self.authenticate()
+        self._trace_room_connection(
+            "AUTHENTICATION_SUCCEEDED",
+            selected_server=str(getattr(self, "auth_server", "") or ""),
+        )
         # Android saves AuthResult.server into SharedPreferences and then
         # Client uses that saved server for the WebSocket. Do the same:
         # authenticated server first, configured default only as fallback.
@@ -33484,9 +36621,16 @@ class TalkinBot:
                         self.ws = RawWebSocket(url, list(header_lines), timeout=20, debug=RAW_DIAGNOSTIC)
                         self.ws.connect()
                         self._start_heartbeat()
+                        self._trace_room_connection(
+                            "WEBSOCKET_CONNECTED",
+                            host=host,
+                            port=str(port),
+                            path=path,
+                        )
                         self.log("[WS] CONNECTED:", url)
                         self.log("[WS] custom headers:", [x.split(":",1)[0] + ": <redacted>" if x.lower().startswith(("username:","password:")) else x for x in header_lines])
                         self.bootstrap_after_connect()
+                        self._start_youtube_cookie_health_check()
                         if self._db_success_notice_pending and BOT_MASTER:
                             notice_sent = self.send_private_text(
                                 BOT_MASTER,
@@ -33539,10 +36683,23 @@ class TalkinBot:
                             elif kind == "ping":
                                 continue
                             elif kind == "pong":
+                                self.log(
+                                    "[WS] pong received; payload_matches_heartbeat=",
+                                    message == b"talkin-heartbeat",
+                                    "payload_len=",
+                                    len(message) if isinstance(message, (bytes, bytearray)) else "unknown",
+                                )
                                 continue
                             elif kind == "text":
                                 self.log("[WS] unexpected text frame received")
                             elif kind == "close":
+                                self._trace_room_connection(
+                                    "WEBSOCKET_CLOSE_FRAME",
+                                    phase="active_session",
+                                    close_frame=str(message)[:1000],
+                                    connected_rooms=sorted(str(room) for room in getattr(self, "connected_rooms", set())),
+                                    last_room=str(self.room or ""),
+                                )
                                 raise ConnectionError(f"WebSocket closed by server: {message}")
                         self._stop_heartbeat()
                         return
@@ -33573,10 +36730,18 @@ class TalkinBot:
             missing.append("BOT_ID (or BOT_USERNAME)")
         if not BOT_PWD:
             missing.append("BOT_PWD (or BOT_PASSWORD)")
-        if not self.room and not MASTER_SERVICE_ENABLED:
+        if not self.room and not MASTER_SERVICE_ENABLED and STARTUP_JOIN_ENABLED:
             missing.append("GROUP_TO_JOIN (or FIRST_ROOM)")
-        if DEBUG and not QUIET_MODE:
-            print(f"[ROOM_POLICY] startup={'ALL_SAVED_ROOMS' if AUTO_JOIN_ALL_ROOMS else 'FIRST_ROOM_ONLY'} verification={'ON' if VERIFICATION_ENABLED else 'OFF'}", flush=True)
+        print(
+            f"[ROOM_POLICY] startup={('DISABLED' if not STARTUP_JOIN_ENABLED else 'ALL_SAVED_ROOMS' if AUTO_JOIN_ALL_ROOMS else 'FIRST_ROOM_ONLY')} "
+            f"selected_room={self.room!r} saved_rooms={len(_persistent_rooms())} "
+            f"startup_join_enabled={STARTUP_JOIN_ENABLED} auto_join_all_rooms={AUTO_JOIN_ALL_ROOMS} "
+            f"room_message_logging={'ON' if LOG_ROOM_MESSAGES else 'OFF'} "
+            f"voluntary_room_leave={'BLOCKED' if PREVENT_ROOM_LEAVE else 'ALLOWED'} "
+            f"system_admin_invites={'ON' if SYSTEM_ADMIN_INVITES_ENABLED else 'OFF'} "
+            f"verification={'ON' if VERIFICATION_ENABLED else 'OFF'}",
+            flush=True,
+        )
         if missing:
             raise SystemExit(
                 "Missing required deployment variables: " + ", ".join(missing) + ". "
@@ -33594,7 +36759,7 @@ class TalkinBot:
         try:
             ytdlp_version = getattr(getattr(yt_dlp, "version", None), "__version__", "installed") if yt_dlp else "MISSING"
             js_runtime_status = []
-            for runtime_name in ("deno", "node"):
+            for runtime_name in ("node", "deno"):
                 runtime_path = shutil.which(runtime_name)
                 if runtime_path:
                     try:
@@ -33616,6 +36781,7 @@ class TalkinBot:
         except Exception as diagnostic_exc:
             self.log("[MEDIA_DIAGNOSTICS] failed:", type(diagnostic_exc).__name__)
         while not self.stop_event.is_set():
+            temporary_auth_rejection = False
             try:
                 self.run_once()
                 # run_once normally blocks until stop_event or a socket error;
@@ -33624,8 +36790,31 @@ class TalkinBot:
             except Exception as e:
                 self.last_error = str(e)
                 raw_reason = self._redact_connection_secrets(e)
+                temporary_auth_rejection = (
+                    "authentication rejected" in raw_reason.casefold()
+                    and "unknown error occurred" in raw_reason.casefold()
+                )
+                self._trace_room_connection(
+                    "RECONNECT_ATTEMPT_FAILED",
+                    failure_kind="authentication_rejected" if temporary_auth_rejection else "transport_or_runtime",
+                    error=raw_reason,
+                    last_room=str(self.room or ""),
+                    next_delay_seconds=float(getattr(self, "_reconnect_delay", 0) or 0),
+                    first_cause=str(getattr(self, "_pending_reconnect_reason", "") or "")[:1200],
+                )
+                if temporary_auth_rejection:
+                    # This server response can be transient. Keep the normal
+                    # reconnect loop alive and retry at a bounded interval;
+                    # do not send room-leave commands or alter known_rooms.
+                    self._reconnect_delay = min(
+                        max(float(getattr(self, "_reconnect_delay", 10.0)), 10.0), 30.0
+                    )
+                    self.log(
+                        "[AUTH] temporary authentication rejection; saved rooms preserved; retrying"
+                    )
                 normal_transport_close = _is_normal_ws_close_reason(raw_reason)
-                if "code': 1000" in raw_reason or '"code": 1000' in raw_reason:
+                if (("code': 1000" in raw_reason or '"code": 1000' in raw_reason)
+                        and "timeout_error" not in raw_reason.casefold()):
                     raw_reason = "الخادم أغلق WebSocket إغلاقًا طبيعياً (1000): " + raw_reason
                 if "1009" in raw_reason:
                     raw_reason = "الخادم أغلق WebSocket بسبب حجم الرسالة (1009): " + raw_reason
@@ -33634,12 +36823,20 @@ class TalkinBot:
                     # a close frame. Reconnect, but do not report it as a bot
                     # failure or send a noisy "connection returned" alert.
                     self.log("[WS] socket closed normally; reconnecting quietly")
-                    self._pending_reconnect_reason = ""
+                    # Preserve any earlier root cause collected during this
+                    # reconnect cycle; a clean close alone remains silent.
                     self._reconnect_delay = 10.0
                 else:
                     if self.room:
                         raw_reason = f"{raw_reason[:850]} | آخر غرفة: {self.room}"
-                    self._pending_reconnect_reason = raw_reason[:1200]
+                    existing_reason = str(getattr(self, "_pending_reconnect_reason", "") or "").strip()
+                    if temporary_auth_rejection and existing_reason:
+                        auth_detail = self._redact_connection_secrets(e)
+                        self._pending_reconnect_reason = (
+                            f"{existing_reason} | فشل إعادة المصادقة لاحقاً: {auth_detail}"
+                        )[:1200]
+                    else:
+                        self._pending_reconnect_reason = raw_reason[:1200]
                 if isinstance(getattr(self, "_inflight_command", None), dict):
                     self._pending_reconnect_command = dict(self._inflight_command)
                 if DEBUG and not QUIET_MODE:
@@ -33650,7 +36847,10 @@ class TalkinBot:
                     print(f"[BOT] reconnecting in {int(delay)}s...", flush=True)
                 if self.stop_event.wait(delay):
                     break
-                self._reconnect_delay = min(self._reconnect_delay * 2.0, self._reconnect_delay_max)
+                if temporary_auth_rejection:
+                    self._reconnect_delay = min(max(self._reconnect_delay, 15.0), 30.0)
+                else:
+                    self._reconnect_delay = min(self._reconnect_delay * 2.0, self._reconnect_delay_max)
 
 
 if __name__ == "__main__":
