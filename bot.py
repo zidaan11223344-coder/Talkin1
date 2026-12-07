@@ -1,3 +1,4 @@
+# REALTIME_PATCH: TalkinChat fast command path 2026-11-30
 import base64
 import copy
 import json
@@ -261,6 +262,80 @@ def _music_js_runtime():
                 continue
         _MUSIC_JS_RUNTIME_CHECKED = True
         return _MUSIC_JS_RUNTIME_VALUE
+
+
+def _music_environment_diagnostic_text():
+    """Build a compact, secret-safe report of YouTube music prerequisites."""
+    from importlib import metadata as importlib_metadata
+
+    lines = ["🧪 فحص الأغاني", "━━━━━━━━━━━━"]
+    lines.append(f"Python: {sys.version.split()[0]}")
+
+    node_binary = os.getenv("NODE_BINARY", "").strip()
+    if node_binary and not Path(node_binary).is_file():
+        node_binary = shutil.which(node_binary) or ""
+    if not node_binary:
+        node_binary = shutil.which("node")
+    node_version = "غير موجود"
+    if node_binary and Path(node_binary).is_file():
+        try:
+            probe = subprocess.run(
+                [node_binary, "--version"], capture_output=True, text=True,
+                timeout=4, check=False,
+            )
+            version_text = (probe.stdout or probe.stderr).strip()
+            match = re.search(r"v?(\d+)\.(\d+)\.(\d+)", version_text)
+            if probe.returncode == 0 and match:
+                version_tuple = tuple(int(part) for part in match.groups())
+                node_version = version_text + (" ✅" if version_tuple >= (22, 0, 0) else " ❌ يلزم 22+")
+            else:
+                node_version = "تعذر قراءة الإصدار"
+        except Exception as exc:
+            node_version = f"تعذر الفحص ({type(exc).__name__})"
+    lines.append(f"Node.js: {node_version}")
+
+    ytdlp_version = getattr(getattr(yt_dlp, "version", None), "__version__", "غير مثبت") if yt_dlp else "غير مثبت"
+    lines.append(f"yt-dlp: {ytdlp_version}")
+    try:
+        ejs_version = importlib_metadata.version("yt-dlp-ejs")
+        lines.append(f"EJS challenge scripts: مثبتة ({ejs_version}) ✅")
+    except importlib_metadata.PackageNotFoundError:
+        lines.append("EJS challenge scripts: حزمة yt-dlp-ejs غير ظاهرة؛ يوجد تنزيل احتياطي من GitHub")
+    except Exception:
+        lines.append("EJS challenge scripts: تعذر تحديد الإصدار؛ يوجد تنزيل احتياطي من GitHub")
+    lines.append(f"JavaScript runtime المختار: {_music_js_runtime() or 'غير متاح ❌'}")
+    lines.append("مصدر EJS الاحتياطي: GitHub مفعّل")
+
+    ffmpeg_binary = shutil.which("ffmpeg")
+    if ffmpeg_binary:
+        try:
+            probe = subprocess.run(
+                [ffmpeg_binary, "-version"], capture_output=True, text=True,
+                timeout=4, check=False,
+            )
+            first_line = (probe.stdout or probe.stderr).splitlines()[0].strip()
+            lines.append(f"FFmpeg: {first_line[:100]} ✅" if probe.returncode == 0 else "FFmpeg: موجود لكن فشل تشغيله ❌")
+        except Exception as exc:
+            lines.append(f"FFmpeg: تعذر الفحص ({type(exc).__name__}) ❌")
+    else:
+        lines.append("FFmpeg: غير موجود ❌")
+
+    lines.append(f"PO Token provider URL: {'مضبوط' if YOUTUBE_POT_BASE_URL else 'غير مضبوط'}")
+    lines.append("ملاحظة: ضبط الرابط لا يثبت أن مزوّد PO Token يعمل؛ لم يُختبر الاتصال به.")
+    lines.append(f"YouTube cookies: {'مضبوطة' if (YOUTUBE_COOKIES or YOUTUBE_COOKIES_2 or YOUTUBE_COOKIE_FILES) else 'غير مضبوطة'}")
+    lines.append(f"PUBLIC_MEDIA_URL: {'مضبوط' if _public_base_url() else 'غير مضبوط ❌'}")
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        probe_file = DATA_DIR / ".music_diagnostic_write_test"
+        probe_file.write_text("ok", encoding="utf-8")
+        probe_file.unlink(missing_ok=True)
+        data_status = "قابل للكتابة ✅"
+    except Exception as exc:
+        data_status = f"غير قابل للكتابة ({type(exc).__name__}) ❌"
+    lines.append(f"مجلد البيانات: {DATA_DIR} — {data_status}")
+    lines.append("هذا فحص إعدادات فقط؛ لا يضمن قبول YouTube للطلب أو اكتمال التشغيل على جهاز المستمع.")
+    return "\n".join(lines)
+
 # Audius is an additional lightweight source used primarily by live broadcast.
 # It can search the catalog and expose a streamable MP3 URL without first
 # downloading the whole song to Railway. The API supports read-only access;
@@ -513,7 +588,7 @@ GAME_COMMANDS = {
 # Arabic and English aliases are normalized before lookup so hamza and ة/ه variants work.
 TIMED_TREASURE_ANNOUNCEMENT_INTERVAL_SECONDS = 300.0
 ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS = 120.0
-ROYAL_HUNT_APPEARANCE_DELAY_SECONDS = 2.0
+ROYAL_HUNT_APPEARANCE_DELAY_SECONDS = 0.0  # Legacy setting; appearance is randomized per round.
 ROYAL_HUNT_ROUND_DURATION_SECONDS = ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
 ROYAL_HUNT_COOLDOWN_SECONDS = 60.0
 ROYAL_HUNT_CATCH_CHANCE_PERCENT = 20
@@ -1119,6 +1194,11 @@ def _select_persistent_data_dir():
     candidates = []
     if configured:
         candidates.append(Path(configured).expanduser())
+    railway_mount = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", "").strip()
+    if railway_mount:
+        candidates.append(Path(railway_mount).expanduser() / "talkin1")
+    elif Path("/data/talkin1").exists() or os.path.ismount("/data"):
+        candidates.append(Path("/data/talkin1"))
     candidates.append(BASE_DIR / "data")
     for candidate in candidates:
         try:
@@ -1308,6 +1388,66 @@ except Exception as _cookie_setup_error:
 
 MUSIC_LIBRARY_DIR = DATA_DIR / "music_library"
 MUSIC_CACHE_DIR = DATA_DIR / "music_cache"
+MUSIC_CURRENT_FILE = DATA_DIR / "music_current.json"
+_MUSIC_CURRENT_FILE_LOCK = threading.RLock()
+
+def _load_persisted_music_current():
+    """Restore recent track metadata; audio stays on disk, never in RAM/JSON."""
+    try:
+        payload = json.loads(MUSIC_CURRENT_FILE.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            return {}
+        now, restored = time.time(), {}
+        for key, item in payload.items():
+            if not isinstance(item, dict):
+                continue
+            created = float(item.get("created_at") or 0)
+            query = str(item.get("query") or "").strip()
+            if not key or not query or now - created > 7 * 24 * 60 * 60:
+                continue
+            restored[str(key)] = {
+                "requester": str(item.get("requester") or key),
+                "title": str(item.get("title") or "أغنية"),
+                "artist": str(item.get("artist") or ""), "query": query,
+                "duration": max(0, int(item.get("duration") or 0)),
+                "source": str(item.get("source") or "Music"), "created_at": created,
+                # Discard expired stream links/volatile working paths; share flow
+                # resolves the saved query from persistent disk cache or re-downloads.
+                "url": "", "local_path": "",
+            }
+        return restored
+    except Exception:
+        return {}
+
+def _persist_music_current_entry(username, info):
+    """Atomically persist compact track metadata for restart-safe sharing."""
+    key = _norm_user(username)
+    if not key or not isinstance(info, dict) or not str(info.get("query") or "").strip():
+        return False
+    safe = {
+        "requester": str(info.get("requester") or username),
+        "title": str(info.get("title") or "أغنية")[:240],
+        "artist": str(info.get("artist") or "")[:240],
+        "query": str(info.get("query") or "")[:500],
+        "duration": max(0, int(info.get("duration") or 0)),
+        "source": str(info.get("source") or "Music")[:100],
+        "created_at": float(info.get("created_at") or time.time()),
+    }
+    try:
+        with _MUSIC_CURRENT_FILE_LOCK:
+            try:
+                payload = json.loads(MUSIC_CURRENT_FILE.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict): payload = {}
+            except Exception:
+                payload = {}
+            payload[key] = safe
+            payload = dict(sorted(payload.items(), key=lambda row: float((row[1] or {}).get("created_at") or 0))[-1000:])
+            temporary = MUSIC_CURRENT_FILE.with_suffix(".tmp")
+            temporary.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            os.replace(temporary, MUSIC_CURRENT_FILE)
+        return True
+    except Exception:
+        return False
 try:
     if MUSIC_LIBRARY_ENABLED:
         MUSIC_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
@@ -1412,7 +1552,7 @@ _STATE_FILE_NAMES = (
     "messages.json", "published_posts.json", "media_stats.json", "game_stats.json", "game_levels.json", "mining_game.json", "shop_data.json", "game_control.json", "crop_plots.json",
     "tracked_rooms.json", "blocked_rooms.json", "room_users.json", "invite_history.json", "replies.json",
     "moderation.json", "mf.json", "filter_bans.json", "bot_bans.json", "last_bot_bans.json", "money_game_win_state.json", "publish_bans.json", "mvip_masters.json", "name_image_corrections.json", "name_image_settings.json", "welcome.json", "custom_welcomes.json", "custom_games.json",
-    "custom_commands.json", "repair_state.json", "wager_state.json", "cricket_state.json", "last_action.json", "backup_manifest.json",
+    "custom_commands.json", "repair_state.json", "wager_state.json", "cricket_state.json", "last_action.json", "royal_hunt.json", "dragon_hunters.json", "top_diamond.json", "backup_manifest.json",
 )
 
 def _json_has_real_data(path):
@@ -1458,11 +1598,12 @@ GIFT_COSTS = {"1":50,"2":75,"3":100,"4":125,"5":150,"6":175,"7":200,"8":250,"9":
 API_BASE_URL = os.getenv("API_BASE_URL", "https://chatp.net/api?").rstrip("?") + "?"
 HOST = os.getenv("HOST_HEADER", "chatp.net").strip()
 WS_HOSTS = [x.strip() for x in os.getenv("WS_HOSTS", "chatp.net").split(",") if x.strip()]
-DEFAULT_PORT = os.getenv("SOCKET_PORT", "5335").strip()
+DEFAULT_PORT = os.getenv("SOCKET_PORT", "5333").strip() or "5333"
 WS_PATHS = [x.strip() if x.strip().startswith("/") else "/" + x.strip()
             for x in os.getenv("WS_PATHS", "/server").split(",") if x.strip()]
 if not WS_PATHS:
     WS_PATHS = ["/server"]
+# Kept for older deployment configs; TalkinChat 6.1.5 sends android-test in AuthRequest.
 REFERRER_URL = os.getenv("REFERRER_URL", "")
 SDK = os.getenv("SDK", "35")
 LANGUAGE = os.getenv("LANGUAGE", "").strip()
@@ -1537,13 +1678,20 @@ _MANUFACTURER = "samsung"
 _MODEL = "SM-G998B"
 SDK = os.getenv("SDK", "35").strip() or "35"
 DEVICE_MODEL = os.getenv("DEVICE_MODEL", "").strip() or (
-    "444$" + _MANUFACTURER + "-" + _MODEL + "$" + SDK
+    "515$" + _MANUFACTURER + "-" + _MODEL + "$" + SDK
 )
+if DEVICE_MODEL.startswith(("444$", "512$")):
+    DEVICE_MODEL = "515$" + DEVICE_MODEL.split("$", 1)[1]
 
 API_VER = "2"
 CLIENT_VER = "1"
-AUTH_VER = "444"
+AUTH_OS = "android-test"
+AUTH_VER = "515"
 AUTH_METHOD = "1"
+AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "okhttp/5.5.1").strip() or "okhttp/5.5.1"
+WS_B_FLAG = os.getenv("WS_B_FLAG", "1").strip()
+if WS_B_FLAG not in {"0", "1"}:
+    WS_B_FLAG = "1"
 
 # Keep these enabled for easy troubleshooting.
 DEBUG = os.getenv("DEBUG", "0") == "1"
@@ -1551,13 +1699,13 @@ DEBUG = os.getenv("DEBUG", "0") == "1"
 # or to the persistent runtime log. Set QUIET_MODE=0 and DEBUG=1 temporarily
 # only when troubleshooting is needed.
 QUIET_MODE = os.getenv("QUIET_MODE", "1").strip() == "1"
-# Room-chat content is recorded for diagnosis. Set LOG_ROOM_MESSAGES=0 to disable.
-LOG_ROOM_MESSAGES = os.getenv("LOG_ROOM_MESSAGES", "1").strip() == "1"
+# Room-chat content is disabled by default; set LOG_ROOM_MESSAGES=1 only for temporary diagnosis.
+LOG_ROOM_MESSAGES = os.getenv("LOG_ROOM_MESSAGES", "0").strip() == "1"
 # Runtime room-event diagnostics are disabled by default. Set ROOM_EVENT_DEBUG=1 only while debugging.
 ROOM_EVENT_DEBUG = os.getenv("ROOM_EVENT_DEBUG", "0").strip() == "1"
 # Trace room membership and transport control events without logging chat bodies,
 # private-message text, credentials, or authentication headers.
-ROOM_CONNECTION_TRACE = os.getenv("ROOM_CONNECTION_TRACE", "1").strip() == "1"
+ROOM_CONNECTION_TRACE = os.getenv("ROOM_CONNECTION_TRACE", "0").strip() == "1"
 # The user requested no voluntary room departures. The server can still close
 # the WebSocket; reconnect/bootstrap restores the configured room.
 PREVENT_ROOM_LEAVE = True
@@ -1662,7 +1810,7 @@ def encode_auth_request(username: str, password: str, captcha_code: str = "", ca
         _field_string(5, captcha_url, True),
         _field_string(6, str(uuid.uuid4()), True),
         _field_string(7, SDK, True),
-        _field_string(8, "android@" + REFERRER_URL, True),
+        _field_string(8, AUTH_OS, True),
         _field_string(9, AUTH_VER, True),
         _field_string(10, "2", True),
         _field_string(11, DEVICE_ID, True),
@@ -6143,7 +6291,7 @@ def _default_help_sections():
             '📋 أوامر الإدارة — 12 | أدوات وتشغيل ومال\n━━━━━━━━━━━━\nتشغيل/إيقاف الحماية: enable/disable protection؛ sf@on/off لنتائج الألعاب لا فلتر الكلمات\nتشغيل/إيقاف الدعوات والألعاب؛ تشغيل/إيقاف لعبة المزاد؛ تشغيل لعبة الكريكيت / start cricket game؛ .cr 0 / stop cricket game\nفتح/غلق المليون والمليار؛ إضافة/استرجاع/استعادة العاب@اسم@عدد؛ زيادة/زود ألعاب@اسم@عدد\nds@on/off؛ توديع@on/off؛ وداع@on/off؛ farewell@on/off — رسائل المغادرة\nسجل/السجل/ارسل السجل/إرسال السجل/ارسال اللوق/send log/log؛ backup/full backup؛ restart/restart bot/restart platform\nmsb@اسم@عدد، -sb@اسم@عدد، ts@اسم@عدد — الماستر الأساسي في الخاص؛ تحويل للكل@عدد؛ transfer history/log\nسلفني/loan؛ سدد سلفتي/repay loan؛ سدد@اسم؛ نسبة مزاد/نسبه مزاد رقم؛ ربح@اسم/-ربح@اسم/سحب ربح@اسم\nالمزاد: افتح مزاد، مزايده للانضمام، ابدا المزاد، رقم العرض في دورك، تمرير، اقفل المزاد.', 
         ],
         2: [
-            '🎵 الموسيقى — 1\n━━━━━━━━━━━━\n.sa اسم الأغنية — تشغيل مباشر من YouTube، ثم تنزيل من مصدر بديل عند تعذره\n.aax اسم الأغنية — تشغيل رابط صوت YouTube المباشر أولاً، ثم المصادر الاحتياطية\nsher@اسم — مشاركة آخر أغنية مع مستخدم\nمشاركة صورتي@اسم — إرسال الصورة الشخصية كملف خاص\nمشاركة اسمي@اسم — إرسال بطاقة الاسم كملف خاص\n\nمثال: .sa يا ليل\naax يا ليل\nsher@ahmd555\n\n🔒 تشغيل الأغاني للحسابات الموثقة.',
+            '🎵 الموسيقى — 1\n━━━━━━━━━━━━\nتشغيل اسم الأغنية — تشغيل رسالة صوتية مباشرة من YouTube داخل الغرفة\n.sa اسم الأغنية — تشغيل مباشر من YouTube، ثم تنزيل من مصدر بديل عند تعذره\n.aax اسم الأغنية — تشغيل رابط صوت YouTube المباشر أولاً، ثم المصادر الاحتياطية\nsher@اسم — مشاركة آخر أغنية مع مستخدم\nمشاركة صورتي@اسم — إرسال الصورة الشخصية كملف خاص\nمشاركة اسمي@اسم — إرسال بطاقة الاسم كملف خاص\n\nمثال: .sa يا ليل\naax يا ليل\nsher@ahmd555\n\n🔒 تشغيل الأغاني للحسابات الموثقة.',
             '❤️ التفاعلات والصور والشبيه — 2\n━━━━━━━━━━━━\nصمم صورتي — ينشئ صورة حسابك داخل دائرة 3D متحركة ويحفظها\nانشر صورتي — ينشر آخر تصميم لصورتك في كل الغرف مع أزرار التفاعلات\nاسم احمد — ينشئ بطاقة اسم فاخرة ويحفظها\nانشر اسمي — ينشر آخر بطاقة اسم في كل الغرف مع أزرار التفاعلات\nتغيير صورتك / غير صورتك / تغيير صورة البوت / غير صورة البوت — تغيير صورة البوت (ماستر)\n👍 إعجاب lk@كود / Like lk@code\n❤️ أحببت lv@كود / Love lv@code\n👎 عدم إعجاب dl@كود / Dislike dl@code\n💬 تعليق cm@كود نص / Comment cm@code msg\n🚨 بلاغ report@كود نص / Report report@code msg\nإعجاب أو Like بدون كود — التفاعل مع آخر منشور\n\nصورتي — إرسال صورة حسابك الحقيقية مباشرة داخل الغرفة\n.صوره اسم_المستخدم أو موضوع — بحث آمن عن صورة من الإنترنت\n.صوره — صورة عشوائية: 30% قرود والباقي صورة بالغ/بالغة حسب الجنس المعروف\nشبيه@اسم / شبيهك@اسم — بحث آمن عن صورة شبيهة\n📌 SafeSearch صارم، وطلبات الصور المخلة محظورة.',
         ],
         3: [
@@ -6151,7 +6299,7 @@ def _default_help_sections():
             '🎮 A3 — الألعاب — 2: الرهان والحظ\n━━━━━━━━━━━━\n14. رهان@مبلغ — bet/wager\n15. مضاربة@مبلغ — duel\n16. حظي@مبلغ — my luck\n17. استثمار@مبلغ — investment\n18. حظ@مبلغ — luck@amount\n44. كمين — تحدي لاعبَين؛ من يتفادى الفخ يفوز بمليار نقطة.\nتوب المراهنين / توب رهان — ترتيب أعلى 10 حسب إجمالي الرهانات المسجلة.\n📌 الحد الأدنى لجميع الرهانات المدفوعة 100k نقطة؛ اكتب 100k أو أكثر. «حظ» بلا مبلغ يبقى مجانيًا.',
             '🎮 A3 — الألعاب — 3: البنك والجوائز\n━━━━━━━━━━━━\n19. بنك مليون — bank million\n20. مليار — billion\n21. زرع@رمز — farm/crop@item\n22. فيس@اسم — face@name\n📌 زرع أو farm يعرض المحاصيل؛ 30 محصولاً كحد أقصى في كل قائمة، ثم ns للتالي. الأسماء العربية والإنجليزية مقبولة.',
             '🎮 A3 — الألعاب — 4: ألعاب الغرف\n━━━━━━━━━━━━\n23. ثعبان — snake/snakes and ladders\n24. لودو — ludo\n25. سنارة — fishing/fishing rod/snare\n26. برق — lightning\n27. ياقوت — ruby\n28. صدام — crash\n29. كاشف — detector/guess who\n\n🔨 المزاد العالمي: الماستر في الخاص يرسل شغل لعبة مزاد / أوقف لعبة مزاد.\nافتح مزاد — يختار البوت سلعة نادرة ويرسل صورتها (≤50 KB).\nمزايده — تسجيل؛ عند 3 مشاركين يبدأه الفاتح، وعند 5 يبدأ تلقائياً.\nبعد البدء: المزايدة بالدور لمدة 60 ثانية، ولكل لاعب 10 ثوانٍ قبل التمرير التلقائي. عند دورك اكتب «زايد <المبلغ>»؛ أول مزايدة لا تقل عن السعر الابتدائي، وكل مزايدة لاحقة أعلى من السعر الحالي بـ10,000,000 نقطة على الأقل، أو اكتب «تمرير». يتجاهل البوت أوامر المزايدة خارج الدور بصمت.\nأثناء الجولة، مزايده تعني أن المزاد شغال؛ انتظر انتهاءه. فاتح الجولة أو الماستر يستطيع إقفاله بأمر «اقفل المزاد». بعد الإغلاق: «زايد/مزايده» يرد بأن المزاد مغلق وانتظر جولة أخرى.\nsv — عرض مقتنيات المزاد؛ red auction <الرمز> — الاسترداد بالحظ بنسبة الربح/الخسارة المضبوطة.',
-            '🎮 A3 — ألعاب إضافية\n━━━━━━━━━━━━\nسدد سلفتي — خصم السلفة كاملة من رصيدك إذا كان كافياً.\n30. زواج / marriage\n31. تحدي / challenge\n32. لغز / riddle\n33. مزاج / mood\n34. حصانه / horse\n35. تسليه / entertainment\n36. بورصة / stock — استثمار تلقائي بالذهب بعد التحذير؛ بورصتي لسجلك\n37. اسرق@اسم / steal\n38. شبيه@اسم / lookalike\n39. Shot / شوت — صيد عادي؛ التنين بعد الإعلان\nبيع@الماس الملكي@العدد — بيع الألماسات الملكية\nبيع@التنين الملكي@العدد — بيع التنانين الملكية\n40. صيد مزه / صيد مز — اختيار عضو من الغرفة وعرض صورة حسابه الفعلية\n41. طليقي — اختيار طليق عشوائي\n42. خلع — حكم مزاح ورد النفقات\n43. طلاق — حكم مزاح بالثلاث\n🌋 هروب — شارك في جولة البركان (5 لاعبين؛ ناجٍ واحد وجائزة 10b). للماستر: فحص بركان لعرض بطاقة الفوز.\n📌 ns للقائمة التالية.',
+            '🎮 A3 — ألعاب إضافية\n━━━━━━━━━━━━\nسدد سلفتي — خصم السلفة كاملة من رصيدك إذا كان كافياً.\n30. زواج / marriage\n31. تحدي / challenge\n32. لغز / riddle\n33. مزاج / mood\n34. حصانه / horse\n35. تسليه / entertainment\n36. بورصة / stock — استثمار تلقائي بالذهب بعد التحذير؛ بورصتي لسجلك\n37. اسرق@اسم / steal\n38. شبيه@اسم / lookalike\n39. Shot / شوت — صيد عادي؛ التنين بعد الإعلان\nبيع@الماس الملكي@العدد — استبدال الألماسات الملكية بنقاط\nبيع@التنين الملكي@العدد — استبدال التنانين الملكية بنقاط\n40. صيد مزه / صيد مز — اختيار عضو من الغرفة وعرض صورة حسابه الفعلية\n41. طليقي — اختيار طليق عشوائي\n42. خلع — حكم مزاح ورد النفقات\n43. طلاق — حكم مزاح بالثلاث\n🌋 هروب — شارك في جولة البركان (5 لاعبين؛ ناجٍ واحد وجائزة 10b). للماستر: فحص بركان لعرض بطاقة الفوز.\n📌 ns للقائمة التالية.',
             '🏏 A3 — الألعاب — 6: الكركيت\n━━━━━━━━━━━━\nللماستر في الخاص: تشغيل لعبة الكركيت / start cricket game لتفعيل الملفات؛ الإيقاف .cr 0 / stop cricket game.\nللموثقين داخل الغرفة: أرسل .cr 1 لفتح الإعداد، ثم أرسل رقمًا من 1 إلى 4 (مثل .cr 4) وبعدها يرسل كل لاعب Join. عند بدء المباراة يعلن البوت أسماء الفريقين والغرفتين في جميع غرفه، ثم تنضم الغرفة الثانية بـ Join.\nبعد اكتمال الفريقين: 1 هجوم أو 2 دفاع. كل لاعب 6 كرات؛ أرسل 0–6. bot أو cricket 1..4 مباراة فردية. الجائزة 200,000 نقطة، مع صور الكرات والبطّة والهتريك.',
         ],
         4: [
@@ -10882,10 +11030,10 @@ class TalkinBot:
         self._outbound_last_sent = 0.0
         try:
             self._outbound_min_gap = max(
-                0.02, float(os.getenv("WS_OUTBOUND_MIN_GAP_SECONDS", "0.12") or 0.12)
+                0.005, float(os.getenv("WS_OUTBOUND_MIN_GAP_SECONDS", "0.02") or 0.02)
             )
         except (TypeError, ValueError):
-            self._outbound_min_gap = 0.12
+            self._outbound_min_gap = 0.02
         self.stop_event = threading.Event()
         # Bounded worker pools keep expensive media tasks away from the event
         # dispatcher without creating an unlimited number of short-lived threads.
@@ -11158,7 +11306,7 @@ class TalkinBot:
         self.db.sign_in()
         self._db_success_notice_pending = bool(_STATE_DB_ENABLED and _STATE_DB and BOT_MASTER)
         self.music_last = defaultdict(float)
-        self.music_current = {}
+        self.music_current = _load_persisted_music_current()
         self._profile_status_lock = threading.Lock()
         self._profile_status_timer = None
         self._profile_status_check_timer = None
@@ -11190,6 +11338,10 @@ class TalkinBot:
         self._stock_market_user_cooldowns = {}
         self._dragon_hunters_lock = threading.RLock()
         self._royal_hunt = RoyalHuntStore(ROYAL_HUNT_FILE)
+        try:
+            self._save_royal_top_diamond_snapshot()
+        except Exception as exc:
+            self.log("[ROYAL-HUNT] initial top diamond snapshot failed:", repr(exc))
         self._royal_hunt_lock = threading.RLock()
         self._royal_result_broadcast_lock = threading.Lock()
         self._royal_hunt_event = None
@@ -12125,7 +12277,7 @@ class TalkinBot:
             r = self.http.post(
                 url,
                 data=body,
-                headers={"Content-Type": "application/octet-stream", "User-Agent": "Talkinchat/1.0 (Android 12; net.chatp)"},
+                headers={"Content-Type": "application/octet-stream", "User-Agent": AUTH_USER_AGENT},
                 timeout=15,
             )
             r.raise_for_status()
@@ -12165,12 +12317,11 @@ class TalkinBot:
         return base64.b64encode((value or "").encode("utf-8")).decode("ascii")
 
     def app_ws_headers(self):
-        """Use the default TalkinChat 5.8.3 Client branch: a single `b` header.
+        """Build the TalkinChat 6.1.5 `b` header, including its final mode flag.
 
-        Client.smali checks SharedPreferences `default/m` with default `n`.
-        On the normal/default path it calls M9/c.c(), which builds `b` from:
-        captcha_id @ android_id @ device_model @ android@language@photo_version@roster_version
-        and Base64.NO_WRAP encodes the whole string.
+        The 6.1.5 client appends @0 for a new connection or @1 for a resumed
+        connection. Keep @1 as the default used by the supplied working bot;
+        WS_B_FLAG can select the other supported mode.
         """
         user_id = str((self.auth or {}).get("user_id") or os.getenv("USER_ID", "0"))
         captcha_id = getattr(self, "captcha_id", os.getenv("CAPTCHA_ID", "0"))
@@ -12183,7 +12334,8 @@ class TalkinBot:
             DEVICE_MODEL + "@android@" +
             LANGUAGE + "@" +
             photo_version + "@" +
-            roster_version
+            roster_version + "@" +
+            WS_B_FLAG
         )
         encoded = self.b64(raw)
         if DEBUG:
@@ -12324,20 +12476,39 @@ class TalkinBot:
                 self.log("[STREAM_OUT]", safe)
         except Exception as exc:
             self.log("[STREAM_OUT] decode failed:", repr(exc))
-        # Serialize and pace at the bot layer as well as inside RawWebSocket.
-        # This protects the connection when many worker threads publish at once.
+        # Serialize all writes, but do not make a normal text reply wait behind
+        # the transport pacing timer. Bulk/game/media callers already have their
+        # own fan-out pacing, while command replies should leave immediately.
+        is_realtime_text = action in {"room_message", "chat_message"}
         with self._outbound_rate_lock:
-            wait_for = self._outbound_min_gap - (
-                time.monotonic() - self._outbound_last_sent
-            )
-            if wait_for > 0 and self.stop_event.wait(wait_for):
-                return False
+            if not is_realtime_text:
+                wait_for = self._outbound_min_gap - (
+                    time.monotonic() - self._outbound_last_sent
+                )
+                if wait_for > 0 and self.stop_event.wait(wait_for):
+                    return False
             if not self.ws:
                 raise RuntimeError("WebSocket is not connected")
             self._outbound_last_sent = time.monotonic()
         try:
             self.ws.send_binary(payload)
         except Exception as exc:
+            try:
+                failed_fields = decode_message(payload)
+                failed_action = str((failed_fields.get(1) or [b""])[0], "utf-8", "ignore")
+                if failed_action in {"room_message", "chat_message"}:
+                    def _safe_failure_field(number):
+                        value = (failed_fields.get(number) or [b""])[0]
+                        return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+                    self.log(
+                        "[TRANSPORT][ERROR] outbound packet failed",
+                        "action=", failed_action,
+                        "room=", _safe_failure_field(6)[:100],
+                        "target=", _safe_failure_field(4)[:100],
+                        "error=", f"{type(exc).__name__}: {exc!r}"[:400],
+                    )
+            except Exception:
+                pass
             if LOG_ROOM_MESSAGES:
                 try:
                     fields = decode_message(payload)
@@ -18138,7 +18309,7 @@ class TalkinBot:
                 mimetypes.guess_type(path.name)[0] or "image/jpeg"
             )
             with path.open("rb") as media_file:
-                response = requests.post(
+                response = _http_session().post(
                     "https://talkinchat.com/upload",
                     data=fields,
                     files={"file": (path.name, media_file, mime_type)},
@@ -18174,7 +18345,9 @@ class TalkinBot:
         normalized_path = None
         try:
             upload_path = media_path
-            if media_type == "audio" and shutil.which("ffmpeg"):
+            already_mp3 = media_type == "audio" and media_path.suffix.lower() == ".mp3" and media_path.stat().st_size > 4096
+            if media_type == "audio" and not already_mp3 and shutil.which("ffmpeg"):
+                (BASE_DIR / "generated_music").mkdir(parents=True, exist_ok=True)
                 normalized_path = BASE_DIR / "generated_music" / f"coffee_{uuid.uuid4().hex}.mp3"
                 proc = subprocess.run(
                     [shutil.which("ffmpeg"), "-y", "-hide_banner", "-loglevel", "error",
@@ -18776,9 +18949,9 @@ class TalkinBot:
                     # audio/video format when a particular YouTube client exposes
                     # no standalone audio stream.
                     "format": "bestaudio/best",
-                    "socket_timeout": 8,
-                    "retries": 2,
-                    "extractor_retries": 2,
+                    "socket_timeout": 4,
+                    "retries": 1,
+                    "extractor_retries": 1,
                     "cachedir": False,
                     "check_formats": False,
                     "http_headers": {
@@ -19896,16 +20069,60 @@ class TalkinBot:
             return info, downloaded_path
 
     def handle_youtube_test_command(self, room, query, requester):
-        """Compatibility wrapper: the YouTube test uses the shared direct-first player."""
+        """Play only a direct YouTube source using Talkin's native audio message."""
         query = str(query or "").strip()
         if not query:
-            self.send_room_text(room, "❌ اكتب: .aax اسم الأغنية")
+            self.send_room_text(room, "❌ اكتب: تشغيل يوتيوب اسم الأغنية (أو .yt اسم الأغنية)")
             return True
-        return self.handle_music_command(
-            room, ".aax " + query, requester,
-            broadcast_all=False, with_reactions=False, room_output=True,
-            live_stream=False,
-        )
+        now = time.time()
+        last = self.music_last.get(requester, 0)
+        if now - last < MUSIC_COOLDOWN:
+            self.send_room_text(room, f"⏳ انتظر {int(MUSIC_COOLDOWN - (now - last)) + 1} ثانية.")
+            return True
+        self.music_last[requester] = now
+        self.send_room_text(room, f"⏳ اختبار يوتيوب فقط: جاري تجهيز «{query[:100]}»...")
+
+        def worker():
+            try:
+                started = time.monotonic()
+                result = self._music_live_source(query)
+                elapsed = time.monotonic() - started
+                if not isinstance(result, dict):
+                    raise RuntimeError("لم يعثر مسار YouTube المباشر على رابط صوت صالح")
+                audio_url = str(result.get("url") or "").strip()
+                if not audio_url.startswith(("http://", "https://")):
+                    raise RuntimeError("YouTube لم يُرجع رابطًا صالحًا للصوت")
+                source = str(result.get("source") or "YouTube").casefold()
+                if "youtube" not in source and "youtu" not in audio_url.casefold():
+                    raise RuntimeError("المصدر الذي أعاده محلل يوتيوب ليس YouTube")
+                title = str(result.get("title") or query).strip()
+                duration = int(result.get("duration") or 0)
+                sent = self.send_room_media(room, audio_url, "audio", duration)
+                if sent is False:
+                    raise RuntimeError("Talkin لم يقبل رسالة الصوت القادمة من رابط YouTube")
+                info = {
+                    "requester": requester, "title": title,
+                    "artist": str(result.get("uploader") or result.get("channel") or "YouTube"),
+                    "url": audio_url, "local_path": "", "query": query,
+                    "duration": duration, "source_url": str(result.get("source_url") or ""),
+                    "source": "YouTube", "direct_stream": True, "created_at": time.time(),
+                }
+                self.music_current[_norm_user(requester)] = info
+                _persist_music_current_entry(requester, info)
+                self.log("[MUSIC][YOUTUBE-TEST][SUCCESS]", "title=", title[:150],
+                         "duration=", duration, "resolver_seconds=", round(elapsed, 3), "room=", room)
+                self.send_room_text(
+                    room,
+                    f"✅ أُرسل الصوت من YouTube فقط عبر رسالة Talkin الصوتية.\n"
+                    f"🎵 {title}\n⏱️ المدة: {duration // 60}:{duration % 60:02d}\n"
+                    "إذا توقف قبل نهاية المدة، فالمشكلة في رابط/تدفق YouTube نفسه؛ لم أستخدم مصدرًا بديلًا."
+                )
+            except Exception as exc:
+                self._log_music_exception("youtube_only_test_failed", exc, room=room,
+                                          requester=_norm_user(requester), query=query)
+                self.send_room_text(room, "❌ فشل اختبار YouTube فقط: " + str(exc).replace("\n", " ")[:350])
+        threading.Thread(target=worker, name="youtube-only-test", daemon=True).start()
+        return True
 
     def _lavalink_search_track(self, query):
         """Resolve a YouTube track through Lavalink v4 for Talkin media delivery.
@@ -20338,6 +20555,7 @@ class TalkinBot:
                     "direct_stream": bool((info or {}).get("direct_stream")),
                     "created_at": time.time(),
                 }
+                _persist_music_current_entry(requester, self.music_current[_norm_user(requester)])
                 if with_reactions:
                     music_code = uuid.uuid4().hex[:4]
                     music_codes = {kind: music_code for kind in ("like", "love", "dislike", "comment", "report")}
@@ -20409,32 +20627,25 @@ class TalkinBot:
         return True
 
     def _prepare_private_audio_from_url(self, source_url, title="song"):
-        """Materialize a playable URL as a small MP3 for the official DM upload.
-
-        Room playback may keep only a short-lived stream URL.  The private
-        Talkin upload endpoint needs an actual file, so use this conservative
-        fallback before reporting failure.  It is intentionally limited to
-        HTTP(S) URLs already selected by the music pipeline and does not alter
-        the normal yt-dlp/provider download path.
-        """
+        """Materialize a selected audio URL to a persistent on-disk MP3."""
         source_url = str(source_url or "").strip()
         if not source_url.startswith(("http://", "https://")):
             raise RuntimeError("رابط الصوت المباشر غير صالح")
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("ffmpeg غير متوفر لتحويل ملف الصوت")
-        output_dir = BASE_DIR / "generated_music"
+        output_dir = MUSIC_CACHE_DIR
         output_dir.mkdir(parents=True, exist_ok=True)
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", str(title or "song"))[:50].strip("._") or "song"
         source_path = output_dir / f"private_source_{uuid.uuid4().hex}.download"
         output_path = output_dir / f"private_{stem}_{uuid.uuid4().hex}.mp3"
+        keep_output = False
         try:
             total = 0
             with _http_session().get(
                 source_url,
                 headers={"User-Agent": "Talkinchat/5.8.3", "Accept": "audio/*,*/*;q=0.5"},
-                stream=True,
-                timeout=(10, 45),
+                stream=True, timeout=(10, 45),
             ) as response:
                 response.raise_for_status()
                 declared = int(response.headers.get("content-length") or 0)
@@ -20442,8 +20653,7 @@ class TalkinBot:
                     raise RuntimeError("ملف الصوت المباشر أكبر من الحد المسموح")
                 with source_path.open("wb") as output:
                     for chunk in response.iter_content(chunk_size=256 * 1024):
-                        if not chunk:
-                            continue
+                        if not chunk: continue
                         total += len(chunk)
                         if total > MUSIC_MAX_BYTES:
                             raise RuntimeError("ملف الصوت المباشر أكبر من الحد المسموح")
@@ -20459,13 +20669,18 @@ class TalkinBot:
             if process.returncode != 0 or not output_path.is_file() or output_path.stat().st_size <= 4096:
                 detail = (process.stderr or "").strip()[-240:]
                 raise RuntimeError("تعذر تحويل رابط الصوت إلى MP3" + (f": {detail}" if detail else ""))
+            keep_output = True
             return output_path
         finally:
             try:
                 source_path.unlink(missing_ok=True)
             except Exception:
                 pass
-
+            if not keep_output:
+                try:
+                    output_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
     def share_last_music(self, sender: str, target: str, room: str = ""):
         """Share the requester's last prepared track as text plus a real MP3 file."""
         sender = str(sender or "").strip().lstrip("@")
@@ -20549,6 +20764,7 @@ class TalkinBot:
                 title = str(info.get("title") or title)
                 artist = str(info.get("artist") or artist)
                 self.music_current[_norm_user(sender)] = info
+                _persist_music_current_entry(sender, info)
                 # send_private_media uploads local_path through Talkin's official
                 # upload endpoint; the public media server is not needed here.
                 media_url = str(prepared_path)
@@ -20607,6 +20823,7 @@ class TalkinBot:
                 title = str(info.get("title") or title)
                 artist = str(info.get("artist") or artist)
                 self.music_current[_norm_user(sender)] = info
+                _persist_music_current_entry(sender, info)
                 local_file_size = int(fresh_path.stat().st_size)
                 self.log("[MUSIC][SHARE] replacement file ready", "source=", (fresh_info or {}).get("source", "unknown"), "bytes=", local_file_size)
 
@@ -20631,7 +20848,8 @@ class TalkinBot:
                 self.log("[MUSIC] share text failed; continuing with audio:", repr(exc))
             # Do not batch the two private messages: let the text packet leave
             # first, then send the playable audio attachment.
-            time.sleep(0.60)
+            # The transport already serializes/paces packets; do not add a
+            # fixed 600 ms delay to every private audio share.
             media_error = None
             try:
                 self.log(
@@ -23117,7 +23335,7 @@ class TalkinBot:
                     self._royal_hunt_next_due = time.time() + 10.0
 
     def _open_royal_hunt_silently(self, event_id):
-        """Make the announced target catchable after the delay without another message."""
+        """Reveal the target at its randomized in-round time without blocking commands."""
         with self._royal_hunt_lock:
             event = getattr(self, "_royal_hunt_event", None)
             if (not isinstance(event, dict) or event.get("id") != event_id or event.get("winner")
@@ -23126,7 +23344,13 @@ class TalkinBot:
             event["announced"] = True
             event.pop("opening_pending", None)
             event["appearance_complete_at"] = time.monotonic()
-        self.log("[ROYAL-HUNT] target appeared silently", event_id)
+            kind = str(event.get("kind") or "royal_diamond")
+            rooms = list(event.get("rooms") or [])
+        # The opening announcement is sent once per round, like the ordinary
+        # Shot game. The actual royal target drops silently at its randomized
+        # point inside the round, so nobody can win by simply being first/last
+        # to send the command before the target exists.
+        self.log("[ROYAL-HUNT] target appeared silently", event_id, "kind=", kind, "rooms=", len(rooms))
 
     def _start_royal_hunt_event(self, item=None, announce=True):
         now = time.time()
@@ -23143,7 +23367,9 @@ class TalkinBot:
                 "id": self._royal_hunt_round_seq, "kind": item,
                 "multi_winner": item in getattr(self, "_royal_hunt_open_kinds", set()),
                 "announcement_at": now,
-                "appears_at": now + ROYAL_HUNT_APPEARANCE_DELAY_SECONDS,
+                # Set again when announcement packets finish so the item always
+                # appears at a random point inside the actual playable round.
+                "appears_at": now,
                 "ends_at": now + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS,
                 "next_announcement_at": now + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS,
                 "winner": "", "announced": False, "caught_slots": set(), "rooms": [],
@@ -23158,9 +23384,9 @@ class TalkinBot:
         )
         opening_barrier = threading.Barrier(len(rooms)) if rooms else None
         if item == "royal_dragon":
-            announcement_text = "🏹 الجولة الملكية: سهم التنين 🐉\nبدأ الإعلان! بعد ظهور الهدف أرسل «سهم»؛ أول من يكتب الأمر الصحيح يصطاد التنين الملكي."
+            announcement_text = "🏹 الجولة الملكية: سهم التنين 🐉\nبدأت الجولة؛ سيظهر الهدف في وقت عشوائي خلالها. أرسل «سهم» وجرب حظك!"
         else:
-            announcement_text = "💎 الجولة الملكية: صيد الألماسة\nبدأ الإعلان! بعد ظهور الهدف أرسل «الماسه»؛ أول من يكتب الأمر الصحيح يصطاد الألماسة الملكية."
+            announcement_text = "💎 الجولة الملكية: صيد الألماسة\nبدأت الجولة؛ ستظهر الألماسة في وقت عشوائي خلالها. أرسل «الماسه» وجرب حظك!"
 
         announced_rooms = []
         announced_rooms_lock = threading.Lock()
@@ -23217,8 +23443,12 @@ class TalkinBot:
                 current["rooms"] = list(announced_rooms)
                 # Start the full round window only after all opening sends finish.
                 round_opened_at = time.time()
-                current["appears_at"] = round_opened_at + ROYAL_HUNT_APPEARANCE_DELAY_SECONDS
-                current["ends_at"] = round_opened_at + ROYAL_HUNT_ANNOUNCEMENT_INTERVAL_SECONDS
+                round_duration = max(1, int(ROYAL_HUNT_ROUND_DURATION_SECONDS))
+                # The target is hidden for a random interval (0–75% of the
+                # round), rather than appearing after the old fixed 2 seconds.
+                appearance_window = max(1, int(round_duration * 0.75))
+                current["appears_at"] = round_opened_at + secrets.randbelow(appearance_window + 1)
+                current["ends_at"] = round_opened_at + round_duration
                 current["next_announcement_at"] = current["ends_at"]
                 current["preannouncement_complete_at"] = time.monotonic()
         self.log(
@@ -23321,28 +23551,12 @@ class TalkinBot:
             event = self._royal_hunt_event
             active = isinstance(event, dict) and now < float(event.get("ends_at", 0) or 0)
             if not active:
-                if not bypass_cooldown and remaining > 0:
-                    seconds = max(1, int(remaining + 0.999))
-                    if self._effective_room_language(room) == "en":
-                        message = f"⏳ One-minute cooldown for this command. Try again in {seconds} seconds."
-                    else:
-                        command_name = "سهم" if item == "royal_dragon" else "الماسه"
-                        message = f"⏳ تبريد دقيقة واحدة لهذا الأمر؛ أعد «{command_name}» بعد {seconds} ثانية."
-                    self.send_room_text(room, message)
-                    return True
-                if not bypass_cooldown:
-                    cooldowns[cooldown_key] = now + ROYAL_HUNT_COOLDOWN_SECONDS
-                if secrets.randbelow(100) >= ROYAL_HUNT_CATCH_CHANCE_PERCENT:
-                    if self._effective_room_language(room) == "en":
-                        message = "🍀 No luck outside the round. Try again later."
-                    else:
-                        message = "🍀 لم يحالفك الحظ في الصيد هذه المرة؛ جرّب لاحقًا."
-                    self.send_room_text(room, message)
-                    return True
-                if item == "royal_dragon":
-                    catch_item = secrets.choice(("copper_dragon", "iron_dragon", "dragon_scale"))
-                else:
-                    catch_item = secrets.choice(("crystal_shard", "quartz_stone", "shiny_pebble"))
+                # Royal diamond/dragon commands only work during their own
+                # announced round. They must never award a random side-item
+                # outside the round.
+                command_name = "سهم" if item == "royal_dragon" else "الماسه"
+                self.send_room_text(room, f"⏳ لا توجد جولة {('التنين' if item == 'royal_dragon' else 'الماسة')} الآن؛ انتظر الإعلان ثم أرسل «{command_name}»." )
+                return True
             else:
                 event_rooms = event.get("rooms") or []
                 if not event_rooms or not any(_norm_room(room) == _norm_room(r) for r in event_rooms):
@@ -23363,16 +23577,16 @@ class TalkinBot:
                     target = "التنين الملكي" if item == "royal_dragon" else "الألماسة الملكية"
                     self.send_room_text(room, f"⏳ الصيد المتاح الآن هو {current}؛ لم تظهر {target} في هذه الجولة.")
                     return True
-                if event.get("winner") and not multi_winner:
-                    # The first royal prize stays unique. Later claims are
-                    # redirected to the existing ordinary game without ending
-                    # the announcement window or altering its next schedule.
+                if not multi_winner and event.get("winner"):
+                    # The target was already caught by another player in this
+                    # round. Keep the existing behavior of falling back to the
+                    # ordinary game instead of awarding the royal item twice.
                     delegate_to_mining = item == "royal_diamond"
                     delegate_to_animals = item == "royal_dragon"
                     event_id = event.get("id")
                 else:
-                    # Closed rounds award one winner. Open rounds award each
-                    # distinct participant at most once, serialized by this lock.
+                    # Once the randomized target has actually appeared, the
+                    # first valid command wins. There is no random catch chance.
                     if multi_winner:
                         caught_slots.add(sender_key)
                     else:
@@ -23431,7 +23645,14 @@ class TalkinBot:
             }
             value = values.get(catch_item, 100_000)
             self._royal_hunt.add(sender, sender, catch_item, room)
-            _add_points(sender, value, repay_loan=True)
+            # Royal diamond/dragon is an inventory item only. Its nominal value
+            # is redeemed later with the existing بيع@... command; never credit
+            # the points balance at the moment of the catch.
+            if catch_item == "royal_diamond":
+                try:
+                    self._save_royal_top_diamond_snapshot()
+                except Exception as exc:
+                    self.log("[ROYAL-HUNT] top diamond snapshot failed:", repr(exc))
             base = _public_base_url()
             label = labels.get(catch_item, "صيد رمزي ✨")
             is_main_prize = catch_item in {"royal_dragon", "royal_diamond"}
@@ -23443,7 +23664,12 @@ class TalkinBot:
                 winner_card = self._render_royal_winner_card(catch_item, sender, avatar_url)
                 optimized = _optimize_social_media_asset(winner_card) if winner_card else None
             media = f"{base}/publish/{quote(Path(optimized).name)}" if base and optimized else ""
-            message = f"🏆 @{str(sender).lstrip('@')} اصطاد {label}!\n💰 الجائزة: +{_fmt_points(value)} نقطة"
+            if catch_item == "royal_diamond":
+                message = f"🏆 @{str(sender).lstrip('@')} اصطاد {label}!\n💎 تمت إضافتها إلى «صيدي» بدون إضافة نقاط. يمكنك استبدالها لاحقًا بأمر البيع."
+            elif catch_item == "royal_dragon":
+                message = f"🏆 @{str(sender).lstrip('@')} اصطاد {label}!\n🐉 تمت إضافته إلى «صيدي» بدون إضافة نقاط. يمكنك استبداله لاحقًا بأمر البيع."
+            else:
+                message = f"🏆 @{str(sender).lstrip('@')} اصطاد {label}!\n💰 الجائزة: +{_fmt_points(value)} نقطة"
             # During an explicitly opened multi-winner flow, keep each catch
             # (text and winner card) inside the room where it happened. Once the
             # flow is closed, the normal behavior is restored: send both to all
@@ -23492,6 +23718,22 @@ class TalkinBot:
                 self.send_room_text(room, "❌ تعذر إكمال احتساب أو إعلان الفوز؛ راجع سجل البوت.")
             except Exception:
                 pass
+
+    def _save_royal_top_diamond_snapshot(self):
+        """Persist the derived royal-diamond leaderboard for backup/restore."""
+        rows = self._royal_hunt.top_diamonds(50)
+        payload = {
+            "version": 1,
+            "updated_at": int(time.time()),
+            "top": [
+                {"rank": i, "username": str(name), "diamonds": int(count)}
+                for i, (count, name) in enumerate(rows, 1)
+            ],
+        }
+        path = DATA_DIR / "top_diamond.json"
+        _save_local_json(path, payload)
+        _github_sync_after_local_save(path, payload, force=False)
+        return path
 
     def _fishing_event_worker(self):
         interval = 600.0
@@ -25824,133 +26066,6 @@ class TalkinBot:
         except Exception:
             return None
 
-    def _render_snake_board(self, state, winner_name=""):
-        if not PIL_AVAILABLE: return None
-        from PIL import Image, ImageDraw, ImageFont
-        W=1000; H=1160; cell=92; left=40; top=130
-        img=Image.new("RGB",(W,H),(8,15,25)); d=ImageDraw.Draw(img)
-        font=_gift_font("1",24); small=_gift_font("1",18); title_font=_gift_font("1",34)
-        d.rounded_rectangle((20,18,W-20,110), radius=22, fill=(20,35,52), outline=(245,198,70), width=3)
-        if winner_name:
-            # Final result: put the winner's name and avatar INSIDE the final board image.
-            winner_photo = ""
-            try:
-                winner_photo = self.user_photos.get(str(winner_name).casefold(), "") or self._lookup_profile_photo(winner_name)
-            except Exception:
-                pass
-            avatar = _load_sender_avatar(winner_photo, 64) if winner_photo else None
-            if avatar is not None:
-                _paste_avatar_safe(img, avatar, (36, 41))
-            d.text((W//2,38), "🏆 الفائز" if state.get("lang")!="en" else "🏆 WINNER",
-                   fill=(255,215,80), font=small, anchor="ma")
-            _draw_name_centered(
-                d, (W//2, 80), str(winner_name).lstrip('@'), 34,
-                (255,255,255), W - 180, apply_correction=True,
-            )
-        else:
-            d.text((W//2,38), "السلم والثعبان" if state.get("lang")!="en" else "SNAKE & LADDERS", fill=(255,215,80), font=title_font, anchor="ma")
-            roll=state.get("last_roll")
-            if roll is not None:
-                d.text((W//2,82), f"الرول: {roll}" if state.get("lang")!="en" else f"ROLL: {roll}", fill=(235,245,255), font=small, anchor="ma")
-
-        def cell_center(pos):
-            pos=max(1,min(100,int(pos)))
-            idx=pos-1; row=idx//10; col=idx%10
-            if row%2: col=9-col
-            return (left+col*cell+cell//2, top+(9-row)*cell+cell//2)
-
-        # board cells
-        for n in range(1,101):
-            x,y=cell_center(n)
-            x0=x-cell//2; y0=y-cell//2
-            fill=(20,34,48) if n%2 else (24,43,59)
-            d.rectangle((x0,y0,x0+cell,y0+cell), fill=fill, outline=(75,125,155), width=2)
-            d.text((x0+8,y0+6),str(n),fill=(235,240,245),font=font)
-
-        # Realistic-looking ladders: rails + rungs
-        ladders={3:22,8:30,28:55,36:44,51:72,71:92,80:99}
-        for a,b in ladders.items():
-            x1,y1=cell_center(a); x2,y2=cell_center(b)
-            dx=x2-x1; dy=y2-y1; ln=max(1,(dx*dx+dy*dy)**0.5); nx=-dy/ln; ny=dx/ln
-            rail=12
-            for off in (-12,12):
-                d.line((x1+nx*off,y1+ny*off,x2+nx*off,y2+ny*off),fill=(242,190,45),width=7)
-            steps=max(3,int(ln//28))
-            for k in range(1,steps):
-                t=k/steps; cx=x1+dx*t; cy=y1+dy*t
-                d.line((cx+nx*18,cy+ny*18,cx-nx*18,cy-ny*18),fill=(255,225,100),width=6)
-
-        # Realistic-looking snakes: curved segmented body, head and eyes
-        snakes={98:40,95:75,92:70,88:48,62:18,48:26,24:5,17:7}
-        for a,b in snakes.items():
-            x1,y1=cell_center(a); x2,y2=cell_center(b)
-            dx=x2-x1; dy=y2-y1; ln=max(1,(dx*dx+dy*dy)**0.5); px=-dy/ln; py=dx/ln
-            pts=[]
-            for k in range(17):
-                t=k/16; cx=x1+dx*t; cy=y1+dy*t; wave=((k%4)-1.5)*9
-                pts.append((cx+px*wave,cy+py*wave))
-            d.line(pts,fill=(35,190,105),width=20,joint="curve")
-            d.line(pts,fill=(20,120,70),width=11,joint="curve")
-            hx,hy=pts[0]; d.ellipse((hx-17,hy-17,hx+17,hy+17),fill=(40,205,110),outline=(10,70,40),width=3)
-            d.ellipse((hx-8,hy-5,hx-3,hy),fill=(255,255,255)); d.ellipse((hx+3,hy-5,hx+8,hy),fill=(255,255,255))
-            d.ellipse((hx-6,hy-4,hx-4,hy-2),fill=(0,0,0)); d.ellipse((hx+4,hy-4,hx+6,hy-2),fill=(0,0,0))
-            d.line((hx,hy+12,hx+18,hy+12),fill=(230,60,70),width=3)
-
-        # Player profile photos are the pieces; no red circles.
-        colors=[(255,210,70),(80,190,255),(220,90,220),(80,225,130)]
-        for i,(u,pos) in enumerate(state.get("positions",{}).items()):
-            cx,cy=cell_center(pos); photo=""
-            try:
-                photo=self.user_photos.get(str(u).casefold(), "") or self._lookup_profile_photo(u)
-            except Exception:
-                photo=""
-            avatar=_load_sender_avatar(photo, 58) if photo else None
-            if avatar is not None:
-                _paste_avatar_safe(img, avatar, (cx-29,cy-29))
-            else:
-                d.rounded_rectangle((cx-27,cy-27,cx+27,cy+27),radius=12,fill=colors[i%len(colors)],outline=(255,255,255),width=2)
-                d.text((cx,cy),str(i+1),fill=(10,10,10),font=small,anchor="mm")
-            # Keep the piece clean; player names are rendered in the
-            # dedicated legend below the board so long Arabic/Latin names
-            # remain readable and are never clipped by a board cell.
-
-        # Clear player-name panel below the board.  The old 14px text was
-        # too small and was often hidden/overlapped by pieces.
-        panel_y0 = top + 10*cell + 10
-        panel_y1 = H - 12
-        d.rounded_rectangle((20, panel_y0, W-20, panel_y1), radius=18,
-                            fill=(16,30,45), outline=(245,198,70), width=3)
-        players = list(state.get("positions", {}).items())
-        if players:
-            d.text((W//2, panel_y0 + 18), "👤 اللاعبون",
-                   fill=(245,205,80), font=_gift_font("1",22), anchor="ma")
-            col_w = (W-50) / max(1, len(players))
-            for i,(u,_pos) in enumerate(players[:4]):
-                center_x = int(25 + col_w*i + col_w/2)
-                avatar = None
-                try:
-                    photo = self.user_photos.get(str(u).casefold(), "") or self._lookup_profile_photo(u)
-                    avatar = _load_sender_avatar(photo, 42) if photo else None
-                except Exception:
-                    avatar = None
-                if avatar is not None:
-                    _paste_avatar_safe(img, avatar, (center_x-21, panel_y0+42))
-                else:
-                    d.ellipse((center_x-21, panel_y0+42, center_x+21, panel_y0+84),
-                              fill=colors[i%len(colors)], outline=(255,255,255), width=2)
-                    d.text((center_x, panel_y0+63), str(i+1), fill=(10,10,10),
-                           font=_gift_font("1",16), anchor="mm")
-                # Actual mixed-font measurement keeps Arabic names centered and
-                # automatically reduces the font size for long usernames.
-                max_name_w = max(70, int(col_w-16))
-                _draw_name_centered(
-                    d, (center_x, panel_y0+91),
-                    "@" + str(u).lstrip("@"),
-                    22, (255,255,255), max_name_w
-                )
-
-        out=BASE_DIR/"generated_games"/f"snake_{uuid.uuid4().hex}.jpg"; out.parent.mkdir(parents=True,exist_ok=True)
-        img.save(out,"JPEG",quality=84,optimize=True); return out
 
     def _game_roll_command(self, raw):
         """Normalize the roll command so common spellings are accepted reliably."""
@@ -26179,15 +26294,6 @@ class TalkinBot:
             return True
         return False
 
-    def _ludo_track(self):
-        """52 square cells around a square loop; no diagonal/arrow movement."""
-        coords=[]
-        # 14x14 perimeter = exactly 52 square cells.
-        for c in range(14): coords.append((c,0))
-        for r in range(1,14): coords.append((13,r))
-        for c in range(12,-1,-1): coords.append((c,13))
-        for r in range(12,0,-1): coords.append((0,r))
-        return coords
 
     def _ludo_path_coords(self):
         """Authentic-looking 15x15 Ludo main track (52 cells, no numbers drawn)."""
@@ -28929,7 +29035,12 @@ class TalkinBot:
             if room_name and key not in seen:
                 seen.add(key); cleaned.append(room_name)
         if not cleaned:
+            print("[ROOM] serial restore: no rooms to join", flush=True)
             return {"sent": 0, "skipped": 0}
+        print(
+            f"[ROOM] serial restore starting: count={len(cleaned)} fast_restore={fast_restore}",
+            flush=True,
+        )
         sent=0; skipped=0
         if fast_restore:
             # Startup restore must not wait for one ACK per room. The reader
@@ -29006,6 +29117,7 @@ class TalkinBot:
                     if rejoin_gap:
                         time.sleep(rejoin_gap)
                 try:
+                    print(f"[ROOM] startup join attempt: {target}", flush=True)
                     if self.join_room(target, force=bool(fast_restore), requested_by=sender):
                         sent += 1
                         if fast_restore:
@@ -32729,97 +32841,7 @@ class TalkinBot:
             return True
         return False
 
-    def _ocr_publish_image(self, media_url):
-        """Extract visible text from a publish image for the same word filter.
 
-        OCR is best-effort: if OCR is unavailable or the image has no readable
-        text, publication continues normally. Arabic and English are both
-        scanned.
-        """
-        if not TESSERACT_AVAILABLE or not PIL_AVAILABLE or not media_url:
-            return ""
-        try:
-            from io import BytesIO
-            r = requests.get(media_url, headers={"User-Agent":"Mozilla/5.0", "Accept":"image/*"}, timeout=(1.5, 2.5))
-            r.raise_for_status()
-            if len(r.content) > 12 * 1024 * 1024:
-                return ""
-            img = Image.open(BytesIO(r.content)).convert("RGB")
-            # Keep OCR responsive on Railway while retaining enough detail for
-            # Arabic text in normal phone screenshots/photos.
-            max_side = 2200
-            if max(img.size) > max_side:
-                ratio = max_side / float(max(img.size))
-                img = img.resize((max(1,int(img.width*ratio)), max(1,int(img.height*ratio))))
-            try:
-                return str(pytesseract.image_to_string(img, lang="ara+eng", config="--psm 6") or "").strip()
-            except Exception:
-                return str(pytesseract.image_to_string(img, lang="eng", config="--psm 6") or "").strip()
-        except Exception as exc:
-            self.log("[PUBLISH-OCR] skipped:", repr(exc))
-            return ""
-
-    def _find_publish_filter_hit(self, text):
-        """Match explicit abusive terms as whole words/phrases, not substrings.
-
-        This prevents harmless captions such as "يلا اكتبو مليار بسرعه بتكسبو"
-        from being blocked merely because a configured word appears inside
-        another word. Arabic diacritics, tatweel, alef variants and punctuation
-        are normalized before matching.
-        """
-        def normalize(value):
-            value = unicodedata.normalize("NFKC", str(value or "")).casefold()
-            value = re.sub(r"[\u0610-\u061a\u064b-\u065f\u0670\u06d6-\u06ed\u0640]", "", value)
-            value = value.translate(str.maketrans({
-                "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا",
-                "ى": "ي", "ؤ": "و", "ئ": "ي",
-            }))
-            value = re.sub(r"[^\w]+", " ", value, flags=re.UNICODE)
-            return " ".join(value.split())
-
-        normalized_text = normalize(text)
-        if not normalized_text:
-            return None
-
-        # These are deliberately limited to clear profanity, direct insults,
-        # and explicit defamatory/sexual slurs. Ordinary game/chat words are
-        # not included. Existing master-managed mf@ words remain supported.
-        defaults = {
-            "شرموط", "شرموطة", "شراميط", "قحبة", "قحاب", "منيوك",
-            "كسم", "كسمك", "كس امك", "كس اختك", "كسختك", "طيزك",
-            "خول", "عاهرة", "زاني", "زانية", "ديوث",
-            "يلعن امك", "يلعن ابوك", "ابن الكلب", "يا ابن الكلب",
-            "fuck", "fucking", "motherfucker", "bitch", "whore",
-            "slut", "cunt",
-        }
-        configured = getattr(self, "banned_words", set()) or set()
-        candidates = set(defaults)
-        candidates.update(str(word) for word in configured if str(word).strip())
-        # Common game/chat vocabulary must never become a publish violation
-        # through an accidental entry in an old moderation-word file.
-        safe_terms = {
-            "يلا", "اكتبو", "اكتبوا", "مليار", "مليون", "بسرعه", "بسرعة",
-            "بتكسبو", "بتكسبوا", "تكسبو", "تكسبوا", "نقاط", "ربح", "فوز",
-        }
-        safe_terms = {normalize(word) for word in safe_terms}
-        candidates = {word for word in candidates if normalize(word) not in safe_terms}
-
-        # Match normalized tokens/phrases with word boundaries. Punctuation
-        # and repeated whitespace cannot bypass the filter, while substrings
-        # inside unrelated words do not trigger it.
-        for word in sorted(candidates, key=lambda item: len(normalize(item)), reverse=True):
-            term = normalize(word)
-            if not term:
-                continue
-            pattern = r"(?<!\w)" + r"\s+".join(re.escape(part) for part in term.split()) + r"(?!\w)"
-            # Also catch punctuation/spacing inserted between the letters of
-            # an abusive word (e.g. ك.س.م) without matching inside other words.
-            compact_term = term.replace(" ", "")
-            obfuscated_pattern = r"(?<!\w)" + r"[\W_]*".join(re.escape(ch) for ch in compact_term) + r"(?!\w)"
-            if (re.search(pattern, normalized_text, flags=re.UNICODE)
-                    or re.search(obfuscated_pattern, normalized_text, flags=re.UNICODE)):
-                return str(word)
-        return None
 
     def _handle_publish_media_legacy(self, room, sender, media_url, description=""):
         if not media_url: return False
@@ -32930,26 +32952,6 @@ class TalkinBot:
                 self.send_private_text(sender, "❌ أخطاء النشر: " + " | ".join(f"{r}: {e[:60]}" for r,e in errors))
         return True
 
-    def _try_publish_pending_media(self, room, media_url, candidates=()):
-        """Consume a pending publish request from any Talkin media wrapper."""
-        media_url = str(media_url or "").strip()
-        if not media_url:
-            return False
-        pending = getattr(self, "publish_pending", {})
-        if not pending:
-            return False
-        tried = set()
-        # فقط صاحب طلب النشر من يتم قبول صورته، وتجاهل أي صورة يرسلها شخص آخر بالغرفة
-        for sender in (candidates or []):
-            sender = str(sender or "").strip()
-            key = _norm_user(sender)
-            if not key or key in tried:
-                continue
-            tried.add(key)
-            if key in pending:
-                if self._handle_publish_media(room, sender, media_url):
-                    return True
-        return False
 
     def _ocr_publish_image(self, media_url, image_bytes=None):
         """Extract visible text from shared image bytes without a second download."""
@@ -35246,6 +35248,13 @@ class TalkinBot:
         command_sender = verified_sender or username or frm or str(event.get(17, "") or "").strip()
         owner_live_music_allowed = _owner_live_music_allowed(self, room, command_sender, body)
         cricket_sender = command_sender
+        music_check_command = body.strip().casefold().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+        if music_check_command in {"فحص اغاني", "فحص الاغاني", "فحص اغاني يوتيوب", "فحص يوتيوب"}:
+            if not _is_primary_master(command_sender):
+                self.send_room_text(room, "🔒 أمر فحص الأغاني مخصص للماستر الأساسي.")
+                return
+            self.send_room_text(room, _music_environment_diagnostic_text())
+            return
         # Bomb replies use digits that Cricket also accepts, so the shared
         # router claims active bomb wires before routing any board-game input.
         if self._route_room_game_input(
@@ -35344,7 +35353,24 @@ class TalkinBot:
             if not getattr(self, "_replaying_bot_action", False):
                 self._remember_bot_action(room, body, frm, is_private=False)
             return
+        youtube_only_match = re.fullmatch(r"(?:تشغيل\s+يوتيوب|يوتيوب|\.yt|yt)\s+(.+)", body.strip(), re.I | re.S)
+        if youtube_only_match:
+            if not is_verified and not owner_live_music_allowed:
+                self.send_room_text(room, f"🔒 @{frm} غير موثّق لتشغيل الأغاني.\n{_verification_notice()}")
+                return
+            self.handle_youtube_test_command(room, youtube_only_match.group(1).strip(), frm)
+            if not getattr(self, "_replaying_bot_action", False):
+                self._remember_bot_action(room, body, frm, is_private=False)
+            return
+        plain_music_match = re.fullmatch(r"تشغيل\s+(.+)", body.strip(), re.I | re.S)
+        plain_music_query = plain_music_match.group(1).strip() if plain_music_match else ""
+        non_music_prefixes = (
+            "الالعاب", "الألعاب", "البوت", "الماستر", "الدعوات", "الحمايه", "الحماية",
+            "سهم", "الماسه", "الماسة", "المزاد", "لعبة المزاد", "لعبة الكركيت", "الكركيت",
+        )
+        is_plain_music = bool(plain_music_query) and not plain_music_query.casefold().startswith(non_music_prefixes)
         if (body.strip().startswith((".تشغيل ", "بث "))
+                or is_plain_music
                 or re.match(r"^(?:play|music|song)\s+.+$", body.strip(), re.I)):
             if not is_verified and not owner_live_music_allowed:
                 self.send_room_text(room, f"🔒 @{frm} غير موثّق لتشغيل الأغاني.\n{_verification_notice()}")
@@ -35352,16 +35378,23 @@ class TalkinBot:
             is_room_broadcast = body.strip().startswith("بث ")
             if re.match(r"^(?:play|music|song)\s+", body.strip(), re.I):
                 command = ".sa " + re.split(r"\s+", body.strip(), maxsplit=1)[1]
+            elif is_plain_music:
+                command = ".sa " + plain_music_query
             else:
                 command = body.replace(".تشغيل ", ".sa ", 1) if not is_room_broadcast else body.replace("بث ", ".sa ", 1)
-            # بث means broadcast to every room connected to this bot;
-            # .تشغيل remains local to the room where it was requested.
-            if self.handle_lavalink_music_command(
-                    room, command.split(" ", 1)[1] if " " in command else "", frm,
-                    mode="live" if is_room_broadcast else "room",
-                    broadcast_all=is_room_broadcast,
-                    with_reactions=False,
-                    room_output=True):
+            query_text = command.split(" ", 1)[1] if " " in command else ""
+            # Plain "تشغيل <song>" and ".تشغيل <song>" use the YouTube-first
+            # voice-message pipeline directly. "بث" keeps the existing live
+            # stream/Lavalink path.
+            if is_room_broadcast:
+                handled_music = self.handle_lavalink_music_command(
+                    room, query_text, frm, mode="live", broadcast_all=True,
+                    with_reactions=False, room_output=True)
+            else:
+                handled_music = self.handle_music_command(
+                    room, ".sa " + query_text, frm, broadcast_all=False,
+                    with_reactions=False, room_output=True, live_stream=False)
+            if handled_music:
                 if not getattr(self, "_replaying_bot_action", False):
                     self._remember_bot_action(room, body, frm, is_private=False)
                 return
@@ -35647,17 +35680,41 @@ class TalkinBot:
     def _event_worker_loop(self):
         while not self.stop_event.is_set():
             try:
-                _priority, _seq, ws, message = self._event_queue.get(timeout=1.0)
+                item = self._event_queue.get(timeout=1.0)
             except queue.Empty:
                 continue
-            lane_key = self._event_lane_key(message)
-            with self._event_lane_guard:
-                lane_lock = self._event_lane_locks.setdefault(lane_key, threading.Lock())
+
+            # Newer queue entries carry a realtime-text flag. Keep compatibility
+            # with older entries that only contain the original four fields.
+            if len(item) >= 5:
+                _priority, _seq, ws, message, realtime_text = item
+            else:
+                _priority, _seq, ws, message = item
+                realtime_text = False
+
+            started = time.monotonic()
             try:
-                # Independent rooms/private senders can proceed in parallel;
-                # commands in one lane remain ordered and state-safe.
-                with lane_lock:
+                if realtime_text:
+                    # A previous user_joined/user_left/roster event can perform
+                    # synchronous moderation or persistence work. Never make a
+                    # normal text command wait behind that work.
                     self._process_message(ws, message)
+                else:
+                    lane_key = self._event_lane_key(message)
+                    with self._event_lane_guard:
+                        lane_lock = self._event_lane_locks.setdefault(
+                            lane_key, threading.Lock()
+                        )
+                    with lane_lock:
+                        self._process_message(ws, message)
+
+                elapsed = time.monotonic() - started
+                if elapsed >= 0.75:
+                    self.log(
+                        "[EVENT-SLOW]",
+                        f"{elapsed:.2f}s",
+                        "realtime_text=" + str(bool(realtime_text)),
+                    )
             except Exception as exc:
                 self.last_error = str(exc)
                 self.log("[EVENT-WORKER] processing failed:", repr(exc))
@@ -35668,30 +35725,49 @@ class TalkinBot:
                     pass
 
     def on_message(self, ws, message):
-        """Queue inbound frames so expensive decoding/commands never block recv()."""
+        """Queue inbound frames while keeping text commands on the realtime path."""
         if isinstance(message, str):
             return
         try:
-            # One shallow protobuf pass is enough to prioritize chat/room text
-            # above low-value roster/stream traffic. The full decode happens
-            # once, inside the worker.
+            # ResultMessage fields:
+            # 8=StreamEvent, 9=ChatMessage, 10=RoomEvent.
+            # Only actual text messages are marked realtime. Join/leave/roster
+            # events stay serialized so their state transitions remain ordered.
             top = decode_message(message)
             priority = 2
-            if 9 in top or 10 in top:
+            realtime_text = False
+
+            if 9 in top:
                 priority = 0
+                realtime_text = True
+            elif 10 in top:
+                priority = 1
+                try:
+                    raw_event = top[10][0]
+                    event = decode_generic(raw_event)
+                    event_type = str(event.get(1, "") or "").casefold().strip()
+                    if event_type == "text":
+                        priority = 0
+                        realtime_text = True
+                except Exception:
+                    # Unknown RoomEvent remains ordered rather than being
+                    # allowed to bypass the membership/state lane.
+                    priority = 1
             elif 8 in top:
                 priority = 1
+
             with self._event_queue_lock:
                 self._event_queue_seq += 1
                 seq = self._event_queue_seq
+
+            queued_item = (
+                priority, seq, ws, bytes(message), realtime_text
+            )
             try:
-                self._event_queue.put_nowait((priority, seq, ws, bytes(message)))
+                self._event_queue.put_nowait(queued_item)
             except queue.Full:
-                # Never let a burst of presence/stream frames freeze command
-                # reception. If the queue is full, make one immediate worker
-                # pass for command-bearing frames; otherwise drop the oldest
-                # low-priority pressure rather than blocking the socket.
-                if priority == 0:
+                # Never let a burst of low-value traffic freeze commands.
+                if realtime_text:
                     try:
                         self._process_message(ws, bytes(message))
                     except Exception as exc:
@@ -36061,20 +36137,40 @@ class TalkinBot:
                     if m_share:
                         self.share_last_music(frm, m_share.group(1))
                         return
+                    youtube_only_match = re.fullmatch(r"(?:تشغيل\s+يوتيوب|يوتيوب|\.yt|yt)\s+(.+)", body.strip(), re.I | re.S)
+                    if youtube_only_match:
+                        if not private_is_verified:
+                            self.send_private_text(frm, f"🔒 @{frm} غير موثّق لاختبار الأغاني.\n{_verification_notice()}")
+                            return
+                        self.handle_youtube_test_command(self.room, youtube_only_match.group(1).strip(), frm)
+                        return
+                    plain_music_match = re.fullmatch(r"تشغيل\s+(.+)", body.strip(), re.I | re.S)
+                    plain_music_query = plain_music_match.group(1).strip() if plain_music_match else ""
+                    non_music_prefixes = (
+                        "الالعاب", "الألعاب", "البوت", "الماستر", "الدعوات", "الحمايه", "الحماية",
+                        "سهم", "الماسه", "الماسة", "المزاد", "لعبة المزاد", "لعبة الكركيت", "الكركيت",
+                    )
+                    is_plain_music = bool(plain_music_query) and not plain_music_query.casefold().startswith(non_music_prefixes)
                     if (body.strip().startswith((".تشغيل ", "بث "))
+                            or is_plain_music
                             or re.match(r"^(?:play|music|song)\s+.+$", body.strip(), re.I)):
                         is_room_broadcast = body.strip().startswith("بث ")
                         if re.match(r"^(?:play|music|song)\s+", body.strip(), re.I):
                             command = ".sa " + re.split(r"\s+", body.strip(), maxsplit=1)[1]
+                        elif is_plain_music:
+                            command = ".sa " + plain_music_query
                         else:
                             command = body.replace(".تشغيل ", ".sa ", 1) if not is_room_broadcast else body.replace("بث ", ".sa ", 1)
                         music_query = command.split(" ", 1)[1] if " " in command else ""
-                        if self.handle_lavalink_music_command(
-                                self.room, music_query, frm,
-                                mode="live" if is_room_broadcast else "room",
-                                broadcast_all=not is_room_broadcast,
-                                with_reactions=False,
-                                room_output=not is_room_broadcast):
+                        if is_room_broadcast:
+                            handled_music = self.handle_lavalink_music_command(
+                                self.room, music_query, frm, mode="live", broadcast_all=True,
+                                with_reactions=False, room_output=not is_room_broadcast)
+                        else:
+                            handled_music = self.handle_music_command(
+                                self.room, ".sa " + music_query, frm, broadcast_all=False,
+                                with_reactions=False, room_output=True, live_stream=False)
+                        if handled_music:
                             return
                     if re.fullmatch(r"(?:حدث\s+كوكيز|تحديث\s+كوكيز|refresh\s+cookies)", body.strip(), re.I):
                         self.handle_youtube_cookie_update_command(self.room, frm, is_private=True)
@@ -36565,6 +36661,11 @@ class TalkinBot:
             }
             if self.room:
                 rooms_to_restore.add(str(self.room).strip())
+        print(
+            f"[ROOM] startup restore plan: count={len(rooms_to_restore)} "
+            f"auto_join_all={AUTO_JOIN_ALL_ROOMS} startup_enabled={STARTUP_JOIN_ENABLED}",
+            flush=True,
+        )
         if rooms_to_restore:
             self._room_restore_candidates = {
                 _norm_room(room_name) for room_name in rooms_to_restore if _norm_room(room_name)
@@ -36576,8 +36677,13 @@ class TalkinBot:
             ).start()
     def run_once(self):
         # Start a fresh live-room view for this WebSocket session.
+        print("[WS] run_once: resetting session and authenticating...", flush=True)
         self._reset_room_connection_state()
         self.authenticate()
+        print(
+            f"[WS] authentication succeeded; auth_server={getattr(self, 'auth_server', '')!r}",
+            flush=True,
+        )
         self._trace_room_connection(
             "AUTHENTICATION_SUCCEEDED",
             selected_server=str(getattr(self, "auth_server", "") or ""),
@@ -36595,11 +36701,9 @@ class TalkinBot:
         elif DEFAULT_PORT:
             ports.append(DEFAULT_PORT)
         if not ports:
-            ports = ["5335"]
+            ports = ["5333"]
 
-        # Exact default 5.8.3 Client.smali branch: Client reads `default/m`
-        # with default `n`, then calls M9/c.c(), which supplies only `b`.
-        # This is also the branch that previously reached HTTP 101 on this server.
+        # Use the current 6.1.5 b-header profile and the auth-selected server first.
         header_lines = self.app_ws_headers()
 
         last_error = None
@@ -36613,6 +36717,7 @@ class TalkinBot:
                 for path in WS_PATHS:
                     self.ws_path = path
                     url = self.websocket_url(path)
+                    print("[WS] trying host/port/path:", host, port, path, url, flush=True)
                     self.log("[WS] trying host/port/path:", host, port, path, url)
                     try:
                         # Y9/v Client.smali does not copy the HTTP auth Session
@@ -36627,9 +36732,15 @@ class TalkinBot:
                             port=str(port),
                             path=path,
                         )
+                        print("[WS] CONNECTED:", url, flush=True)
                         self.log("[WS] CONNECTED:", url)
                         self.log("[WS] custom headers:", [x.split(":",1)[0] + ": <redacted>" if x.lower().startswith(("username:","password:")) else x for x in header_lines])
+                        print("[ROOM] bootstrap_after_connect starting...", flush=True)
                         self.bootstrap_after_connect()
+                        print(
+                            f"[ROOM] bootstrap_after_connect finished; connected_rooms={len(getattr(self, 'connected_rooms', set()))}",
+                            flush=True,
+                        )
                         self._start_youtube_cookie_health_check()
                         if self._db_success_notice_pending and BOT_MASTER:
                             notice_sent = self.send_private_text(
@@ -36706,6 +36817,7 @@ class TalkinBot:
                     except Exception as e:
                         self._stop_heartbeat()
                         last_error = e
+                        print("[WS] host/path failed:", host, port, path, repr(e), flush=True)
                         self.log("[WS] host/path failed:", host, port, path, repr(e))
                         if self._had_connection:
                             threading.Thread(
@@ -36740,6 +36852,12 @@ class TalkinBot:
             f"voluntary_room_leave={'BLOCKED' if PREVENT_ROOM_LEAVE else 'ALLOWED'} "
             f"system_admin_invites={'ON' if SYSTEM_ADMIN_INVITES_ENABLED else 'OFF'} "
             f"verification={'ON' if VERIFICATION_ENABLED else 'OFF'}",
+            flush=True,
+        )
+        print(
+            f"[STARTUP] init complete; saved_rooms={len(_persistent_rooms())}; "
+            f"startup_join={STARTUP_JOIN_ENABLED}; auto_join_all={AUTO_JOIN_ALL_ROOMS}; "
+            f"github_sync={GITHUB_SYNC_ENABLED}",
             flush=True,
         )
         if missing:
@@ -36782,6 +36900,7 @@ class TalkinBot:
             self.log("[MEDIA_DIAGNOSTICS] failed:", type(diagnostic_exc).__name__)
         while not self.stop_event.is_set():
             temporary_auth_rejection = False
+            print("[STARTUP] entering WebSocket connection cycle...", flush=True)
             try:
                 self.run_once()
                 # run_once normally blocks until stop_event or a socket error;
