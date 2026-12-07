@@ -1685,8 +1685,8 @@ if DEVICE_MODEL.startswith(("444$", "512$")):
 
 API_VER = "2"
 CLIENT_VER = "1"
-AUTH_OS = "android-test"
-AUTH_VER = "515"
+AUTH_OS = (os.getenv("AUTH_OS", "android-test").strip() or "android-test")
+AUTH_VER = (os.getenv("AUTH_VER", "515").strip() or "515")
 AUTH_METHOD = "1"
 AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "okhttp/5.5.1").strip() or "okhttp/5.5.1"
 WS_B_FLAG = os.getenv("WS_B_FLAG", "1").strip()
