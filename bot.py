@@ -1678,15 +1678,16 @@ _MANUFACTURER = "samsung"
 _MODEL = "SM-G998B"
 SDK = os.getenv("SDK", "35").strip() or "35"
 DEVICE_MODEL = os.getenv("DEVICE_MODEL", "").strip() or (
-    "515$" + _MANUFACTURER + "-" + _MODEL + "$" + SDK
+    "519$" + _MANUFACTURER + "-" + _MODEL + "$" + SDK
 )
-if DEVICE_MODEL.startswith(("444$", "512$")):
-    DEVICE_MODEL = "515$" + DEVICE_MODEL.split("$", 1)[1]
+if DEVICE_MODEL.startswith(("444$", "512$", "515$")):
+    DEVICE_MODEL = "519$" + DEVICE_MODEL.split("$", 1)[1]
 
 API_VER = "2"
 CLIENT_VER = "1"
 AUTH_OS = (os.getenv("AUTH_OS", "android-test").strip() or "android-test")
-AUTH_VER = (os.getenv("AUTH_VER", "515").strip() or "515")
+_AUTH_VER_CONFIGURED = os.getenv("AUTH_VER", "519").strip() or "519"
+AUTH_VER = "519" if _AUTH_VER_CONFIGURED in {"444", "512", "515"} else _AUTH_VER_CONFIGURED
 AUTH_METHOD = "1"
 AUTH_USER_AGENT = os.getenv("AUTH_USER_AGENT", "okhttp/5.5.1").strip() or "okhttp/5.5.1"
 WS_B_FLAG = os.getenv("WS_B_FLAG", "1").strip()
