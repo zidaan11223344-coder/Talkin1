@@ -33,8 +33,22 @@ a GitHub repository name alone is not a filesystem path. Generated gift cards, w
 their overlays, are stored in `${DATA_DIR}/generated_gifts/`; `DATA_DIR` resolves from
 `BOT_DATA_DIR`, then `PERSISTENT_DATA_DIR`, then `./data`, and cards are served at
 `/gifts/`. `GITHUB_REPO` (default `zidaan11223344-coder/Talkin4`) is used for JSON
-persistent-state backups, not for loading image assets. Platform variables override
-`.env`, and `.env` overrides the defaults in `.env.example`.
+persistent-state backups, not for loading image assets. The bot loads non-empty
+values from the project `.env` before importing its modules; these override ordinary
+host environment variables. Host-assigned `PORT`, volume mount paths, and supported
+host public-domain variables remain host-controlled. Missing values fall back to
+`.env.example` and then to the code defaults. Put credentials in the untracked `.env`
+or the hosting dashboard's secret settings; never commit a real `.env` file.
+
+To reduce RAM and disk use on small hosts, persistent music-file caching and the
+downloaded music library are disabled by default. Music files needed for playback or
+public delivery are temporary (default lease: 900 seconds) and their lease is refreshed
+when the media URL is fetched, including range requests; this short-lived staging is
+necessary so the receiving client can finish downloading. The defaults also limit
+music downloads to 32 MB, use one music worker and one FFmpeg thread, and reduce
+download buffers/fragment concurrency. Tune these through `.env` if the host has more
+resources. Existing files from older deployments are not guaranteed to be erased on
+startup if they are outside the configured generated-media/cache folders.
 
 Spotify track links and text searches can be resolved to a title/artist, then the bot
 uses Audius or its configured direct audio/download fallbacks for playback. Spotify's

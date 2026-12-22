@@ -68,6 +68,32 @@ try:
 except Exception:
     pymysql = None
 from dotenv import dotenv_values, load_dotenv
+# Load configuration before importing project modules: several of them resolve
+# their paths and defaults at import time. Non-empty values in .env are the
+# project's source of truth; host-assigned routing/volume variables stay host-owned.
+_ENV_BASE_DIR = Path(__file__).resolve().parent
+_EXTERNAL_ENV_KEYS = frozenset(os.environ)
+_PLATFORM_MANAGED_ENV_KEYS = frozenset({
+    "PORT", "RAILWAY_VOLUME_MOUNT_PATH", "RAILWAY_PUBLIC_DOMAIN",
+    "RENDER_EXTERNAL_URL", "RENDER_EXTERNAL_HOSTNAME",
+})
+
+def _load_project_environment(project_dir):
+    project_dir = Path(project_dir)
+    try:
+        project_values = dotenv_values(project_dir / ".env")
+    except Exception:
+        project_values = {}
+    for key, value in project_values.items():
+        if (key and value not in (None, "")
+                and key not in _PLATFORM_MANAGED_ENV_KEYS):
+            os.environ[key] = str(value)
+    for key, value in dotenv_values(project_dir / ".env.example").items():
+        if key and value not in (None, "") and key not in os.environ:
+            os.environ[key] = str(value)
+
+_load_project_environment(_ENV_BASE_DIR)
+
 from auction_game import AuctionGame, BIDDING_DURATION_SECONDS, TURN_TIMEOUT_SECONDS, MAX_IMAGE_BYTES, parse_bid_amount as _parse_auction_bid_amount, parse_room_command as _parse_auction_room_command, parse_toggle_command as _parse_auction_toggle_command
 from cricket_integration import CricketIntegration
 import shop as member_shop
@@ -80,19 +106,6 @@ except Exception as _xmpp_invite_import_error:
     # importable when the optional legacy XMPP helper is not deployed.
     def send_room_membership_invites(*args, _error=str(_xmpp_invite_import_error), **kwargs):
         raise RuntimeError(f"Optional XMPP invitation helper unavailable: {_error}")
-# Environment priority: platform variables, then the project's .env, then
-# non-empty defaults from .env.example. This lets deployment-specific paths win.
-_ENV_BASE_DIR = Path(__file__).resolve().parent
-_EXTERNAL_ENV_KEYS = frozenset(os.environ)
-
-def _load_project_environment(project_dir):
-    project_dir = Path(project_dir)
-    load_dotenv(dotenv_path=project_dir / ".env", override=False)
-    for key, value in dotenv_values(project_dir / ".env.example").items():
-        if key and value not in (None, "") and key not in os.environ:
-            os.environ[key] = str(value)
-
-_load_project_environment(_ENV_BASE_DIR)
 
 
 # ============================================================
@@ -129,13 +142,13 @@ except Exception:
     get_display = None
 
 MUSIC_MAX_SECONDS = int(os.getenv("MUSIC_MAX_SECONDS", "900"))
-MUSIC_MAX_MB = float(os.getenv("MUSIC_MAX_MB", "64"))
+MUSIC_MAX_MB = float(os.getenv("MUSIC_MAX_MB", "32"))
 MUSIC_MAX_BYTES = int(MUSIC_MAX_MB * 1024 * 1024)
 # Fast-download tuning. yt-dlp documents http_chunk_size as a way to split
 # HTTP downloads and notes it can help with webserver throttling.
-MUSIC_HTTP_CHUNK_SIZE = int(os.getenv("MUSIC_HTTP_CHUNK_SIZE", str(8 * 1024 * 1024)))
-MUSIC_CONCURRENT_FRAGMENTS = int(os.getenv("MUSIC_CONCURRENT_FRAGMENTS", "16"))
-MUSIC_BUFFER_SIZE = int(os.getenv("MUSIC_BUFFER_SIZE", str(4 * 1024 * 1024)))
+MUSIC_HTTP_CHUNK_SIZE = max(256 * 1024, int(os.getenv("MUSIC_HTTP_CHUNK_SIZE", str(1024 * 1024))))
+MUSIC_CONCURRENT_FRAGMENTS = max(1, min(4, int(os.getenv("MUSIC_CONCURRENT_FRAGMENTS", "2"))))
+MUSIC_BUFFER_SIZE = max(64 * 1024, int(os.getenv("MUSIC_BUFFER_SIZE", str(512 * 1024))))
 MUSIC_THROTTLED_RATE = int(os.getenv("MUSIC_THROTTLED_RATE", str(128 * 1024)))
 MUSIC_COOLDOWN = float(os.getenv("MUSIC_COOLDOWN", "15"))
 MUSIC_DIRECT_CACHE_TTL = float(os.getenv("MUSIC_DIRECT_CACHE_TTL", "45"))
@@ -143,11 +156,13 @@ MUSIC_DIRECT_CACHE_TTL = float(os.getenv("MUSIC_DIRECT_CACHE_TTL", "45"))
 # disposable and bounded; each request still receives its own public media file.
 MUSIC_FILE_CACHE_TTL = max(60.0, float(os.getenv("MUSIC_FILE_CACHE_TTL", "1800")))
 MUSIC_FILE_CACHE_MAX_ITEMS = max(4, int(os.getenv("MUSIC_FILE_CACHE_MAX_ITEMS", "24")))
+MUSIC_FILE_CACHE_ENABLED = os.getenv("MUSIC_FILE_CACHE_ENABLED", "0").strip().lower() not in ("0", "false", "no", "off")
+MUSIC_TEMP_FILE_TTL_SECONDS = max(60, int(os.getenv("MUSIC_TEMP_FILE_TTL_SECONDS", "900")))
 # Permanent reference library: by default retain only tracks whose source
 # explicitly declares a Creative Commons or public-domain license. An operator
 # may opt in to saving additional tracks only when they own them or have explicit
 # permission to retain them (MUSIC_LIBRARY_SAVE_AUTHORIZED=1).
-MUSIC_LIBRARY_ENABLED = os.getenv("MUSIC_LIBRARY_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
+MUSIC_LIBRARY_ENABLED = os.getenv("MUSIC_LIBRARY_ENABLED", "0").strip().lower() not in ("0", "false", "no", "off")
 MUSIC_LIBRARY_SAVE_AUTHORIZED = os.getenv("MUSIC_LIBRARY_SAVE_AUTHORIZED", "0").strip().lower() in ("1", "true", "yes", "on")
 MUSIC_LIBRARY_MAX_GB = max(1.0, float(os.getenv("MUSIC_LIBRARY_MAX_GB", "5")))
 
@@ -977,10 +992,10 @@ GROUP_TO_JOIN = (os.getenv("GROUP_TO_JOIN") or os.getenv("FIRST_ROOM") or "").st
 SYSTEM_ADMIN_INVITES_ENABLED = False
 
 def _config_env_value(names, default=""):
-    """Prefer explicitly supplied host variables over project example defaults."""
+    """Prefer non-empty project .env values, except host-assigned runtime values."""
     names = tuple(names)
     for name in names:
-        if name in _EXTERNAL_ENV_KEYS:
+        if name in _PLATFORM_MANAGED_ENV_KEYS and name in _EXTERNAL_ENV_KEYS:
             value = os.getenv(name)
             if value is not None and str(value).strip():
                 return str(value).strip()
@@ -1451,7 +1466,8 @@ def _persist_music_current_entry(username, info):
 try:
     if MUSIC_LIBRARY_ENABLED:
         MUSIC_LIBRARY_DIR.mkdir(parents=True, exist_ok=True)
-    MUSIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if MUSIC_FILE_CACHE_ENABLED:
+        MUSIC_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 except Exception:
     pass
 GENERATED_GIFTS_DIR = DATA_DIR / "generated_gifts"
@@ -1712,7 +1728,7 @@ ROOM_CONNECTION_TRACE = os.getenv("ROOM_CONNECTION_TRACE", "0").strip() == "1"
 PREVENT_ROOM_LEAVE = True
 
 # Automatic runtime cleanup. This never touches DATA_DIR/persistent JSON state.
-CLEANUP_INTERVAL_SECONDS = max(300, int(os.getenv("CLEANUP_INTERVAL_SECONDS", "3600")))
+CLEANUP_INTERVAL_SECONDS = max(300, int(os.getenv("CLEANUP_INTERVAL_SECONDS", "300")))
 CLEANUP_MAX_AGE_SECONDS = max(3600, int(os.getenv("CLEANUP_MAX_AGE_SECONDS", "3600")))
 CLEANUP_AUDIO_ENABLED = os.getenv("CLEANUP_AUDIO_ENABLED", "1").strip() == "1"
 CLEANUP_GENERATED_ENABLED = os.getenv("CLEANUP_GENERATED_ENABLED", "1").strip() == "1"
@@ -10760,6 +10776,15 @@ def _cleanup_runtime_files(bot=None):
         removed_files = 0
         removed_dirs = 0
 
+        # These directories contain disposable prepared audio only. When disk
+        # retention is disabled, remove any leftovers from older deployments.
+        for music_store, enabled in (
+            (MUSIC_CACHE_DIR, MUSIC_FILE_CACHE_ENABLED),
+            (MUSIC_LIBRARY_DIR, MUSIC_LIBRARY_ENABLED),
+        ):
+            if not enabled and music_store.exists():
+                removed_dirs += _safe_remove_tree(music_store)
+
         # Generated music is disposable: songs are recreated when requested.
         if CLEANUP_AUDIO_ENABLED:
             music_dir = BASE_DIR / "generated_music"
@@ -10767,16 +10792,20 @@ def _cleanup_runtime_files(bot=None):
                 for item in list(music_dir.iterdir()):
                     if _is_youtube_cookie_protected(item):
                         continue
-                    # The prepared MP3 cache must survive routine cleanup so
-                    # repeated songs remain fast across bot restarts.
-                    if item.name == ".music_cache":
+                    # Preserve the legacy cache only when disk caching is enabled.
+                    if item.name == ".music_cache" and MUSIC_FILE_CACHE_ENABLED:
                         continue
                     try:
                         # Keep files created during the current cleanup window.
                         age = now - item.stat().st_mtime
                     except Exception:
                         age = CLEANUP_MAX_AGE_SECONDS + 1
-                    if age < CLEANUP_MAX_AGE_SECONDS:
+                    max_age = (
+                        MUSIC_TEMP_FILE_TTL_SECONDS
+                        if item.is_dir() or item.suffix.lower() in _CLEANUP_SUFFIXES
+                        else CLEANUP_MAX_AGE_SECONDS
+                    )
+                    if age < max_age:
                         continue
                     if item.is_dir():
                         removed_dirs += _safe_remove_tree(item)
@@ -10812,14 +10841,21 @@ def _cleanup_runtime_files(bot=None):
                             relative_item = item.relative_to(generated_dir)
                         except ValueError:
                             continue
-                        # Never prune the prepared MP3 cache under generated_music.
-                        if generated_dir.name == "generated_music" and ".music_cache" in relative_item.parts:
+                        # Preserve the legacy cache only when disk caching is enabled.
+                        if (generated_dir.name == "generated_music" and MUSIC_FILE_CACHE_ENABLED
+                                and ".music_cache" in relative_item.parts):
                             continue
                         try:
                             age = now - item.stat().st_mtime
                         except Exception:
                             age = CLEANUP_MAX_AGE_SECONDS + 1
-                        if age < CLEANUP_MAX_AGE_SECONDS:
+                        max_age = (
+                            MUSIC_TEMP_FILE_TTL_SECONDS
+                            if generated_dir.name == "generated_music"
+                            and (item.is_dir() or item.suffix.lower() in _CLEANUP_SUFFIXES)
+                            else CLEANUP_MAX_AGE_SECONDS
+                        )
+                        if age < max_age:
                             continue
                         if item.is_file() or item.is_symlink():
                             removed_files += _safe_remove_file(item)
@@ -10963,6 +10999,10 @@ class _MediaHandler(SimpleHTTPRequestHandler):
             self.send_error(404); return
         try:
             total=target.stat().st_size; start=0; end=total-1; status=200
+            # A delivered URL may be fetched later and may use multiple Range
+            # requests. Refresh its temporary-file lease on every access.
+            try: os.utime(target, None)
+            except OSError: pass
             rh=self.headers.get("Range")
             if rh and rh.startswith("bytes="):
                 spec=rh.split("=",1)[1].split(",",1)[0].strip(); a,_,b=spec.partition("-")
@@ -11039,7 +11079,7 @@ class TalkinBot:
         # Bounded worker pools keep expensive media tasks away from the event
         # dispatcher without creating an unlimited number of short-lived threads.
         self._music_executor = ThreadPoolExecutor(
-            max_workers=max(1, min(3, int(os.getenv("MUSIC_WORKERS", "2") or 2))),
+            max_workers=max(1, min(3, int(os.getenv("MUSIC_WORKERS", "1") or 1))),
             thread_name_prefix="music-job",
         )
         self._image_executor = ThreadPoolExecutor(
@@ -19303,7 +19343,7 @@ class TalkinBot:
                 raise RuntimeError("FFmpeg غير موجود على الاستضافة")
             proc = subprocess.run([
                 ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                "-threads", "0",
+                "-threads", str(max(1, min(2, int(os.getenv("FFMPEG_THREADS", "1") or 1)))),
                 "-i", str(source), "-vn", "-ac", "2", "-ar", "44100",
                 "-codec:a", "libmp3lame", "-b:a", "192k", str(out_mp3)
             ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=35)
@@ -19345,9 +19385,9 @@ class TalkinBot:
                 "extractor_retries": 0, "file_access_retries": 0,
                 "cachedir": False, "overwrites": True,
                 "continuedl": True,
-                "concurrent_fragment_downloads": 8,
-                "buffersize": 4 * 1024 * 1024,
-                "http_chunk_size": 8 * 1024 * 1024,
+                "concurrent_fragment_downloads": MUSIC_CONCURRENT_FRAGMENTS,
+                "buffersize": MUSIC_BUFFER_SIZE,
+                "http_chunk_size": MUSIC_HTTP_CHUNK_SIZE,
                 "http_headers": {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/122.0.0.0 Safari/537.36"},
                 "check_formats": False,
                 # Node.js 22 is preferred; Deno remains a fallback only when
@@ -19526,7 +19566,7 @@ class TalkinBot:
                     "cachedir": False,
                     "overwrites": True,
                     "continuedl": True,
-                    "concurrent_fragment_downloads": max(2, min(8, MUSIC_CONCURRENT_FRAGMENTS)),
+                    "concurrent_fragment_downloads": max(1, min(4, MUSIC_CONCURRENT_FRAGMENTS)),
                     "buffersize": MUSIC_BUFFER_SIZE,
                     "http_chunk_size": MUSIC_HTTP_CHUNK_SIZE,
                     "check_formats": False,
@@ -19941,7 +19981,10 @@ class TalkinBot:
         candidates = []
         if MUSIC_LIBRARY_ENABLED:
             candidates.append((MUSIC_LIBRARY_DIR / (cache_key + ".mp3"), MUSIC_LIBRARY_DIR / (cache_key + ".json"), None))
-        candidates.append((MUSIC_CACHE_DIR / (cache_key + ".mp3"), MUSIC_CACHE_DIR / (cache_key + ".json"), MUSIC_FILE_CACHE_TTL))
+        if MUSIC_FILE_CACHE_ENABLED:
+            candidates.append((MUSIC_CACHE_DIR / (cache_key + ".mp3"), MUSIC_CACHE_DIR / (cache_key + ".json"), MUSIC_FILE_CACHE_TTL))
+        if not candidates:
+            return None
         for audio_file, meta_file, max_age in candidates:
             try:
                 if not audio_file.is_file() or not meta_file.is_file() or audio_file.stat().st_size <= 4096:
@@ -19978,7 +20021,8 @@ class TalkinBot:
         outdir = BASE_DIR / "generated_music"
         outdir.mkdir(parents=True, exist_ok=True)
         cache_dir = MUSIC_CACHE_DIR
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        if MUSIC_FILE_CACHE_ENABLED:
+            cache_dir.mkdir(parents=True, exist_ok=True)
         normalized_query = _normalize_music_search_text(query_text)
         cache_basis = normalized_query or re.sub(r"\s+", " ", query_text.casefold()).strip()
         cache_key = hashlib.sha256(cache_basis.encode("utf-8")).hexdigest()
@@ -20003,7 +20047,7 @@ class TalkinBot:
             library_dir = MUSIC_LIBRARY_DIR
             library_mp3 = library_dir / (cache_key + ".mp3")
             library_meta = library_dir / (cache_key + ".json")
-            if (not cache_mp3.is_file() and legacy_mp3.is_file() and legacy_meta.is_file()
+            if (MUSIC_FILE_CACHE_ENABLED and not cache_mp3.is_file() and legacy_mp3.is_file() and legacy_meta.is_file()
                     and now - legacy_mp3.stat().st_mtime <= MUSIC_FILE_CACHE_TTL
                     and legacy_mp3.stat().st_size > 4096):
                 try:
@@ -20044,29 +20088,30 @@ class TalkinBot:
                             self.log("[MUSIC] licensed track saved to permanent library:", cache_key[:12])
                     except Exception as exc:
                         self.log("[MUSIC] permanent library write failed:", type(exc).__name__)
-                try:
-                    temp_mp3 = cache_dir / (cache_key + ".tmp.mp3")
-                    temp_meta = cache_dir / (cache_key + ".tmp.json")
-                    shutil.copy2(downloaded_path, temp_mp3)
-                    temp_meta.write_text(json.dumps(dict(info or {}), ensure_ascii=False), encoding="utf-8")
-                    os.replace(temp_mp3, cache_mp3)
-                    os.replace(temp_meta, cache_meta)
-                    os.utime(cache_dir, None)
-                    cached_items = sorted(
-                        (item for item in cache_dir.glob("*.mp3") if item.is_file()),
-                        key=lambda item: item.stat().st_mtime,
-                    )
-                    for stale in cached_items[:-MUSIC_FILE_CACHE_MAX_ITEMS]:
-                        stale.unlink(missing_ok=True)
-                        stale.with_suffix(".json").unlink(missing_ok=True)
-                    self.log("[MUSIC] prepared-file cache stored:", cache_key[:12])
-                except Exception as exc:
-                    self.log("[MUSIC] prepared-file cache write failed:", type(exc).__name__)
-                    for temporary in (cache_dir / (cache_key + ".tmp.mp3"), cache_dir / (cache_key + ".tmp.json")):
-                        try:
-                            temporary.unlink(missing_ok=True)
-                        except Exception:
-                            pass
+                if MUSIC_FILE_CACHE_ENABLED:
+                    try:
+                        temp_mp3 = cache_dir / (cache_key + ".tmp.mp3")
+                        temp_meta = cache_dir / (cache_key + ".tmp.json")
+                        shutil.copy2(downloaded_path, temp_mp3)
+                        temp_meta.write_text(json.dumps(dict(info or {}), ensure_ascii=False), encoding="utf-8")
+                        os.replace(temp_mp3, cache_mp3)
+                        os.replace(temp_meta, cache_meta)
+                        os.utime(cache_dir, None)
+                        cached_items = sorted(
+                            (item for item in cache_dir.glob("*.mp3") if item.is_file()),
+                            key=lambda item: item.stat().st_mtime,
+                        )
+                        for stale in cached_items[:-MUSIC_FILE_CACHE_MAX_ITEMS]:
+                            stale.unlink(missing_ok=True)
+                            stale.with_suffix(".json").unlink(missing_ok=True)
+                        self.log("[MUSIC] prepared-file cache stored:", cache_key[:12])
+                    except Exception as exc:
+                        self.log("[MUSIC] prepared-file cache write failed:", type(exc).__name__)
+                        for temporary in (cache_dir / (cache_key + ".tmp.mp3"), cache_dir / (cache_key + ".tmp.json")):
+                            try:
+                                temporary.unlink(missing_ok=True)
+                            except Exception:
+                                pass
             return info, downloaded_path
 
     def handle_youtube_test_command(self, room, query, requester):
@@ -20635,7 +20680,7 @@ class TalkinBot:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg:
             raise RuntimeError("ffmpeg غير متوفر لتحويل ملف الصوت")
-        output_dir = MUSIC_CACHE_DIR
+        output_dir = BASE_DIR / "generated_music"
         output_dir.mkdir(parents=True, exist_ok=True)
         stem = re.sub(r"[^A-Za-z0-9._-]+", "_", str(title or "song"))[:50].strip("._") or "song"
         source_path = output_dir / f"private_source_{uuid.uuid4().hex}.download"
@@ -20868,6 +20913,17 @@ class TalkinBot:
             except Exception as exc:
                 media_error = exc
                 self.log("[MUSIC] share audio failed:", repr(exc))
+            finally:
+                # Private uploads are complete before send_private_media returns.
+                # Remove only this bot's generated temporary file; never touch
+                # an operator-managed file outside generated_music/.
+                try:
+                    generated_root = (BASE_DIR / "generated_music").resolve()
+                    candidate = Path(local_path).resolve() if local_path is not None else None
+                    if native_local and candidate is not None and candidate.parent == generated_root:
+                        _safe_remove_file(candidate)
+                except Exception:
+                    pass
             if text_error and media_error:
                 raise RuntimeError(f"النص والملف فشلا: {text_error}; {media_error}")
             if media_error:
